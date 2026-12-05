@@ -1,0 +1,217 @@
+{
+ "DEMO-52": {
+  "key": "DEMO-52",
+  "summary": "Фильтр по автору на витрине книг",
+  "status": "В работе",
+  "type": "Задача",
+  "labels": [],
+  "assignee": "user-a",
+  "updated": "2026-11-16",
+  "desc": "Читатель выбирает автора в списке и видит только его книги."
+ },
+ "DEMO-39": {
+  "key": "DEMO-39",
+  "summary": "Витрина: значок «новинка» у свежих поступлений",
+  "status": "В работе",
+  "type": "Задача",
+  "labels": [],
+  "assignee": "user-b",
+  "updated": "2026-11-14",
+  "desc": "Значок показывается 30 дней после поступления."
+ },
+ "DEMO-47": {
+  "key": "DEMO-47",
+  "summary": "Карточка товара: показать год издания",
+  "status": "To Test",
+  "type": "Задача",
+  "labels": [],
+  "assignee": "user-a",
+  "updated": "2026-11-12",
+  "desc": "Год берётся из поля издания и выводится под названием.",
+  "status_since": "2026-11-06"
+ },
+ "DEMO-44": {
+  "key": "DEMO-44",
+  "summary": "Поиск по product catalog без учёта регистра",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [],
+  "assignee": null,
+  "updated": "2026-11-03",
+  "desc": "Запросы «Dune» и «dune» дают разную выдачу.",
+  "dup_links": [
+   "DEMO-41"
+  ]
+ },
+ "DEMO-41": {
+  "key": "DEMO-41",
+  "summary": "Сортировка списка по новизне на витрине",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [],
+  "assignee": "user-b",
+  "updated": "2026-11-03",
+  "desc": "Новые книги должны идти первыми.",
+  "dup_links": [
+   "DEMO-44"
+  ]
+ },
+ "DEMO-33": {
+  "key": "DEMO-33",
+  "summary": "Расчёт срока доставки по почтовому индексу",
+  "status": "To Fix",
+  "type": "Ошибка",
+  "labels": [],
+  "assignee": "user-a",
+  "updated": "2026-11-15",
+  "desc": "Для дальних регионов срок считается неверно.",
+  "status_since": "2026-11-01"
+ },
+ "DEMO-31": {
+  "key": "DEMO-31",
+  "summary": "Курьер: уведомление о задержке заказа",
+  "status": "To Test",
+  "type": "Ошибка",
+  "labels": [],
+  "assignee": null,
+  "updated": "2026-11-02",
+  "desc": "Письмо уходит только после звонка."
+ },
+ "DEMO-36": {
+  "key": "DEMO-36",
+  "summary": "Повторная оплата после отказа банка",
+  "status": "Backlog",
+  "type": "Ошибка",
+  "labels": [],
+  "assignee": "user-a",
+  "updated": "2026-11-05",
+  "desc": "Покупатель не может повторить платёж с той же корзины.",
+  "dup_links": [
+   "DEMO-58"
+  ]
+ },
+ "DEMO-58": {
+  "key": "DEMO-58",
+  "summary": "ПОВТОРНАЯ оплата после отказа банка.",
+  "status": "To Test",
+  "type": "Ошибка",
+  "labels": [],
+  "assignee": "user-b",
+  "updated": "2026-11-18",
+  "desc": "Дубль заявки о повторном платеже.",
+  "status_since": "2026-10-02",
+  "dup_links": [
+   "DEMO-36"
+  ]
+ },
+ "DEMO-21": {
+  "key": "DEMO-21",
+  "summary": "Хранение чеков оплаты на год",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [
+   "needs-tests",
+   "устарело"
+  ],
+  "assignee": null,
+  "updated": "2026-10-20",
+  "desc": "Срок хранения не определён."
+ },
+ "DEMO-29": {
+  "key": "DEMO-29",
+  "summary": "Тест оплаты картой в песочнице",
+  "status": "To Test",
+  "type": "Задача",
+  "labels": [],
+  "assignee": "user-a",
+  "updated": "2026-11-10",
+  "desc": "Нужен сценарий с тестовой картой.",
+  "status_since": "2026-11-07"
+ },
+ "DEMO-24": {
+  "key": "DEMO-24",
+  "summary": "Подсказка у кнопки в корзине",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [],
+  "assignee": "user-b",
+  "updated": "2026-11-04",
+  "desc": "Интерфейс корзины не объясняет, зачем нужна эта кнопка."
+ },
+ "DEMO-26": {
+  "key": "DEMO-26",
+  "summary": "Дашборд заказов для менеджера",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [],
+  "assignee": "user-a",
+  "updated": "2026-11-08",
+  "desc": "Нужны итоги за неделю и за месяц."
+ },
+ "DEMO-18": {
+  "key": "DEMO-18",
+  "summary": "Медленный ответ при выдаче списка заказов",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [],
+  "assignee": "user-b",
+  "updated": "2026-11-11",
+  "desc": "Список из тысячи заказов открывается долго."
+ },
+ "DEMO-12": {
+  "key": "DEMO-12",
+  "summary": "Отчёт для бухгалтерии",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [],
+  "assignee": null,
+  "updated": "2026-09-30",
+  "desc": "Формат отчёта не согласован."
+ },
+ "DEMO-15": {
+  "key": "DEMO-15",
+  "summary": "Тест выгрузки накладных в архив",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [],
+  "assignee": "user-a",
+  "updated": "2026-11-06",
+  "desc": "Проверка относится к складскому учёту."
+ },
+ "DEMO-22": {
+  "key": "DEMO-22",
+  "summary": "Исследовать способ упаковки хрупких книг",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [],
+  "assignee": "user-b",
+  "updated": "2026-11-09",
+  "desc": "Сравнить два вида упаковки по цене."
+ },
+ "DEMO-55": {
+  "key": "DEMO-55",
+  "summary": "Замечания ревью: расчёт скидки",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [
+   "claude",
+   "claude-review-defects"
+  ],
+  "assignee": "user-a",
+  "updated": "2026-11-13",
+  "desc": "Округление скидки расходится с чеком."
+ },
+ "DEMO-50": {
+  "key": "DEMO-50",
+  "summary": "Ревью: порядок книг на витрине",
+  "status": "Backlog",
+  "type": "Задача",
+  "labels": [
+   "claude",
+   "claude-review-defects"
+  ],
+  "assignee": "user-b",
+  "updated": "2026-11-13",
+  "desc": "Порядок зависит от времени запроса."
+ }
+}

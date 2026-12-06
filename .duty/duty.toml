@@ -1,0 +1,13 @@
+schema = 1
+
+[project]
+name = "duty"
+
+[git]
+protected = ["main"]
+default_parent = "main"
+
+[symbols]
+main = "🦑"
+tasks = ["🐋", "🐙", "🐚", "🐟", "🐠", "🐡", "🐬", "🐳", "🦀", "🦈", "🦐",
+         "🦞", "🦭", "🪼", "🫍"]

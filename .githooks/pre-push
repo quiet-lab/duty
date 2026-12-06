@@ -1,0 +1,38 @@
+#!/bin/sh
+# Проверка отправляемых коммитов и имён ссылок на сведения рабочего проекта.
+# Строки стандартного ввода: <местная ссылка> <местный sha> <удалённая ссылка> <удалённый sha>.
+check="$(dirname "$0")/../scripts/public_check.py"
+zero=0000000000000000000000000000000000000000
+status=0
+# Удалённый — имя (первый аргумент) либо адрес, который сопоставляется с именем.
+remote=""
+if git remote | grep -qxF -- "$1"; then
+    remote="$1"
+else
+    for name in $(git remote); do
+        if [ "$(git remote get-url "$name")" = "$1" ]; then
+            remote="$name"
+            break
+        fi
+    done
+fi
+while read -r local_ref local_sha remote_ref remote_sha; do
+    # Удаление ссылки — пропуск.
+    [ "$local_sha" = "$zero" ] && continue
+    name="${remote_ref#refs/heads/}"
+    name="${name#refs/tags/}"
+    python3 -I "$check" refs --only-names --name "$name" || status=1
+    if [ "$(git cat-file -t "$local_sha")" = tag ]; then
+        python3 -I "$check" tag "$local_sha" || status=1
+    fi
+    if [ "$remote_sha" != "$zero" ] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+        python3 -I "$check" range "$remote_sha..$local_sha" || status=1
+    elif [ -n "$remote" ]; then
+        # Новая ссылка: коммиты, которых нет в ссылках этого удалённого.
+        python3 -I "$check" range "$local_sha" --not --remotes="$remote" || status=1
+    else
+        # Удалённый неизвестен: проверяется вся история ссылки.
+        python3 -I "$check" range "$local_sha" || status=1
+    fi
+done
+exit "$status"

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Проверка сообщения коммита на сведения рабочего проекта (scripts/public_check.py).
+exec python3 -I "$(dirname "$0")/../scripts/public_check.py" message "$1"

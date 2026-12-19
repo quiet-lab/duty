@@ -43,7 +43,8 @@
   с идентификатором
   подтверждает запуск, ответа нет — запуск не подтверждён, ход блокируется;
 - `post-tool` на `Bash` дописывает в `created.jsonl` задачи созданное успешной
-  командой (`git worktree add`, `clone`, ветви, `push`, Docker; разбор —
+  командой (`git worktree add`, `clone`, ветви, `push`, Docker: контейнеры,
+  образы с immutable ID, compose, тома, сети, buildx/builder; разбор —
   `scripts/created_commands.py`, запись — `dutylib.record_created`); нет файла
   или команда не разобрана — ничего не пишется, работе хук не мешает;
 - `post-tool` снимает отметку остановки после успешного `SendMessage`
@@ -1001,6 +1002,7 @@ def record_bash(task: Path, data: dict[str, object]) -> None:
         for entry in created_commands.parse_command(
             command, str(cwd or os.getcwd()), output
         ):
+            entry = created_commands.enrich_entry(entry)
             dutylib.record_created(task, {**entry, "by": "hook"})
     except Exception:  # noqa: BLE001 - учёт лучшей попытки: хук работе не мешает
         return

@@ -564,15 +564,140 @@ def _main(argv: list[str]) -> int:
 CREATED_PATH_KEYS = ("path", "repo", "dir")
 
 
+def proc_identity(pid: int | str) -> dict[str, str] | None:
+    """Идентичность живого процесса по `/proc/<pid>`: PID, PGID, start-time,
+    стартовые тики (`starttime` поля 22 stat). None — процесса нет или он зомби."""
+    try:
+        pid_s = str(int(pid))
+        text = Path(f"/proc/{pid_s}/stat").read_text(encoding="utf-8")
+        end = text.rfind(")")
+        fields = text[end + 2 :].split()
+        # fields[0] — состояние (поле 3), fields[2] — pgrp (5),
+        # fields[19] — starttime в тиках (22).
+        if fields[0] == "Z":
+            return None
+        pgid = int(fields[2])
+        start_ticks = int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+    try:
+        btime = next(
+            int(line.split()[1])
+            for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines()
+            if line.startswith("btime ")
+        )
+    except (OSError, ValueError, StopIteration):
+        btime = 0
+    hz = os.sysconf("SC_CLK_TCK")
+    start_time = btime + start_ticks // hz if btime and hz > 0 else 0
+    return {
+        "pid": pid_s,
+        "pgid": str(pgid),
+        "start_time": str(start_time),
+        "start_ticks": str(start_ticks),
+    }
+
+
+def proc_alive(pid: int | str) -> bool:
+    """Процесс с PID жив (не зомби); False — нет или нет прав прочитать stat."""
+    return proc_identity(pid) is not None
+
+
+def proc_run_id_matches(pid: int | str, run_id: str) -> bool:
+    """Принадлежит ли процесс прогону: run_id в окружении (`DUTY_RUN_ID` и родственные
+    переменные), аргументах или рабочем каталоге процесса."""
+    if not run_id:
+        return False
+    want = str(run_id)
+    base = Path(f"/proc/{int(pid)}")
+    try:
+        env = base.joinpath("environ").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        env = []
+    for item in env:
+        key, sep, value = item.partition(b"=")
+        if not sep:
+            continue
+        if (
+            key.decode(errors="replace")
+            in (
+                "DUTY_RUN_ID",
+                "DUTY_RUN",
+                "DUTY_INVOCATION_ID",
+                "DUTY_EXEC_ID",
+            )
+            and value.decode(errors="replace") == want
+        ):
+            return True
+    try:
+        cmd = base.joinpath("cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        cmd = []
+    needles = (want, f"/{want}/", f"-{want}", f"_{want}")
+    for raw in cmd:
+        arg = raw.decode(errors="replace")
+        if any(n in arg for n in needles):
+            return True
+    try:
+        cwd = os.readlink(base / "cwd")
+    except OSError:
+        cwd = ""
+    return bool(cwd and want in cwd)
+
+
+def proc_users() -> list[tuple[int, Path]]:
+    """Текущие каталоги и открытые файлы процессов: (PID, путь). Один обход `/proc`;
+    чужие процессы без прав чтения пропускаются."""
+    users: list[tuple[int, Path]] = []
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        pid = int(p.name)
+        try:
+            users.append((pid, Path(os.readlink(p / "cwd"))))
+        except OSError:
+            pass
+        try:
+            fds = list((p / "fd").iterdir())
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target.startswith("/"):
+                users.append((pid, Path(target.removesuffix(" (deleted)"))))
+    return users
+
+
+def record_process(task: Path, pid: int | str, run_id: str, **extra: object) -> bool:
+    """Записывает процесс с идентичностью из `/proc` (PID, PGID, start-time,
+    стартовые тики) и run_id; запускается средством, создавшим процесс."""
+    ident = proc_identity(pid)
+    if ident is None:
+        return False
+    return record_created(
+        task,
+        {
+            "kind": "process",
+            **ident,
+            "run_id": str(run_id),
+            "by": "owned-launcher",
+            **extra,
+        },
+    )
+
+
 def record_created(task: Path, entry: dict) -> bool:
     """Дописывает созданное задачей в `task/created.jsonl` (учёт приёмки).
 
-    Одна запись — одна строка JSON, одним `write` в режиме `O_APPEND`; к записи
-    добавляется `at_ms` (если нет), `by` сохраняется. Пути (`path`, `repo`,
-    `dir`) приводятся к абсолютным. Повтор записи с теми же полями, кроме
-    `at_ms` и `by`, не дописывается. Файл не создаётся: нет файла — задача
-    прежней версии без учёта. Результат: True — записано, False — уже было
-    или учёта нет.
+    Одна запись — одна строка JSON, одним `write` в режиме `O_APPEND` под
+    блокировкой файла; к записи добавляется `at_ms` (если нет), `by`
+    сохраняется. Пути (`path`, `repo`, `dir`) приводятся к абсолютным.
+    Повтор записи с теми же полями, кроме `at_ms` и `by`, не дописывается.
+    Файл не создаётся: нет файла — задача прежней версии без учёта.
+    Результат: True — записано, False — уже было или учёта нет.
     """
     path = Path(task) / "created.jsonl"
     if not path.is_file():
@@ -591,7 +716,7 @@ def record_created(task: Path, entry: dict) -> bool:
         )
 
     line = (json.dumps(row, ensure_ascii=False) + "\n").encode()
-    fd = os.open(path, os.O_RDWR | os.O_APPEND)
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CLOEXEC)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         with open(path, encoding="utf-8") as stream:
@@ -602,7 +727,13 @@ def record_created(task: Path, entry: dict) -> bool:
                     continue
                 if isinstance(known, dict) and identity(known) == identity(row):
                     return False
-        os.write(fd, line)
+        view = memoryview(line)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("запись created.jsonl прервана")
+            view = view[written:]
+        os.fsync(fd)
         return True
     finally:
         os.close(fd)

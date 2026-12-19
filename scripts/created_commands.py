@@ -10,6 +10,7 @@
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -277,6 +278,164 @@ def parse_compose(rest: list[str], cwd: Path) -> list[dict]:
     return []
 
 
+DOCKER_RUN_VALUE_OPTS = {
+    "--name",
+    "-e",
+    "--env",
+    "--env-file",
+    "--label",
+    "-l",
+    "--label-file",
+    "-p",
+    "--publish",
+    "-v",
+    "--volume",
+    "--mount",
+    "--network",
+    "--net",
+    "--user",
+    "-u",
+    "--workdir",
+    "-w",
+    "--entrypoint",
+    "--restart",
+    "--memory",
+    "-m",
+    "--cpus",
+    "--platform",
+    "--hostname",
+    "-h",
+    "--add-host",
+    "--device",
+    "--cap-add",
+    "--cap-drop",
+    "--pid",
+    "--ipc",
+    "--uts",
+    "--log-driver",
+    "--log-opt",
+    "--stop-signal",
+    "--stop-timeout",
+    "--health-cmd",
+    "--health-interval",
+    "--health-retries",
+    "--health-start-period",
+    "--health-timeout",
+    "--gpus",
+    "--shm-size",
+    "--ulimit",
+    "--tmpfs",
+    "--volume-driver",
+    "--cidfile",
+    "--pull",
+    "--runtime",
+    "--security-opt",
+    "--storage-opt",
+    "--sysctl",
+    "--cgroup-parent",
+    "--group-add",
+    "--dns",
+    "--dns-search",
+    "--dns-opt",
+}
+DOCKER_BUILD_VALUE_OPTS = {
+    "-t",
+    "--tag",
+    "-f",
+    "--file",
+    "--label",
+    "-l",
+    "--build-arg",
+    "--target",
+    "--platform",
+    "--network",
+    "--cache-from",
+    "--cache-to",
+    "--output",
+    "-o",
+    "--progress",
+    "--secret",
+    "--ssh",
+    "--iidfile",
+    "--metadata-file",
+    "--builder",
+    "--add-host",
+    "--ulimit",
+    "--memory",
+    "-m",
+    "--cpus",
+    "--cpu-shares",
+    "--shm-size",
+}
+DOCKER_NETWORK_VALUE_OPTS = {
+    "--aux-address",
+    "--driver",
+    "-d",
+    "--gateway",
+    "--ip-range",
+    "--ipam-driver",
+    "--ipam-opt",
+    "--label",
+    "--opt",
+    "-o",
+    "--scope",
+    "--subnet",
+    "--config-from",
+    "--dns",
+}
+DOCKER_BUILDKIT_VALUE_OPTS = {
+    "--name",
+    "--driver",
+    "--driver-opt",
+    "--config",
+    "--platform",
+    "--append",
+}
+
+
+def scan_docker_args(
+    rest: list[str], value_opts: set[str]
+) -> tuple[list[str], list[str], dict[str, str]]:
+    """Позиционные аргументы, опции и метки `--label k=v` одной команды docker."""
+    positional: list[str] = []
+    options: list[str] = []
+    labels: dict[str, str] = {}
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if arg == "--":
+            positional.extend(rest[i + 1 :])
+            break
+        if arg.startswith("-") and arg != "-":
+            if arg in value_opts and i + 1 < len(rest):
+                options.append(arg)
+                options.append(rest[i + 1])
+                if arg in ("--label", "-l"):
+                    key, sep, value = rest[i + 1].partition("=")
+                    if sep and key:
+                        labels[key] = value
+                i += 2
+                continue
+            if arg.startswith(("--label=", "-l=")):
+                key, sep, value = arg.split("=", 1)[1].partition("=")
+                if sep and key:
+                    labels[key] = value
+            elif arg.startswith("--") and "=" in arg:
+                name, value = arg.split("=", 1)
+                options.append(arg)
+                if name in ("--label",):
+                    key, sep, val = value.partition("=")
+                    if sep and key:
+                        labels[key] = val
+            else:
+                options.append(arg)
+            i += 1
+            continue
+        positional.append(arg)
+        i += 1
+    return positional, options, labels
+
+
 def parse_docker(args: list[str], cwd: Path, compose_tool: bool = False) -> list[dict]:
     if compose_tool:
         return parse_compose(args, cwd)
@@ -292,23 +451,117 @@ def parse_docker(args: list[str], cwd: Path, compose_tool: bool = False) -> list
             "--log-level",
         )
         words = words[2 if value else 1 :]
-    if words[:1] in (["container"], ["image"], ["buildx"]):
+    if words[:1] in (["container"], ["image"]):
         words = words[1:]
     if not words:
         return []
+    if words[:1] == ["volume"]:
+        sub, rest = (words[1] if len(words) > 1 else ""), words[2:]
+        if sub == "create":
+            pos, _, labels = scan_docker_args(
+                rest, {"--name", "--driver", "-d", "--label", "-l", "--opt", "-o"}
+            )
+            # Имя — значение --name или позиционный аргумент.
+            name = ""
+            for i, tok in enumerate(rest):
+                if tok == "--name" and i + 1 < len(rest):
+                    name = rest[i + 1]
+                    break
+                if tok.startswith("--name="):
+                    name = tok.split("=", 1)[1]
+                    break
+            if not name and pos:
+                name = pos[0]
+            if not name:
+                return []
+            entry = {"kind": "volume", "name": name}
+            if labels:
+                entry["labels"] = labels
+            return [entry]
+        return []
+    if words[:1] == ["network"]:
+        sub, rest = (words[1] if len(words) > 1 else ""), words[2:]
+        if sub == "create":
+            pos, _, labels = scan_docker_args(rest, DOCKER_NETWORK_VALUE_OPTS)
+            if not pos:
+                return []
+            entry = {"kind": "network", "name": pos[-1]}
+            if labels:
+                entry["labels"] = labels
+            return [entry]
+        return []
+    if words[:1] == ["buildx"]:
+        sub, rest = (words[1] if len(words) > 1 else ""), words[2:]
+        if sub == "create":
+            pos, options, labels = scan_docker_args(rest, DOCKER_BUILDKIT_VALUE_OPTS)
+            names = option_value(options, ("--name",))
+            name = names[0] if names else (pos[-1] if pos else "")
+            if not name:
+                return []
+            entry = {"kind": "buildkit", "name": name}
+            if labels:
+                entry["labels"] = labels
+            return [entry]
+        return []
     sub, rest = words[0], words[1:]
     if sub in ("run", "create"):
-        names = option_value(rest, ("--name",))
-        return [{"kind": "container", "name": names[0]}] if names else []
+        pos, options, labels = scan_docker_args(rest, DOCKER_RUN_VALUE_OPTS)
+        names = option_value(options, ("--name",))
+        if not names:
+            return []
+        entry = {"kind": "container", "name": names[0]}
+        if labels:
+            entry["labels"] = labels
+        return [entry]
     if sub == "build":
-        return [
-            {"kind": "image", "ref": r} for r in option_value(rest, ("-t", "--tag"))
-        ]
+        pos, options, labels = scan_docker_args(rest, DOCKER_BUILD_VALUE_OPTS)
+        entries = []
+        for ref in option_value(options, ("-t", "--tag")):
+            entry = {"kind": "image", "ref": ref}
+            if labels:
+                entry["labels"] = labels
+            entries.append(entry)
+        return entries
     if sub == "tag" and len(rest) >= 2:
         return [{"kind": "image", "ref": rest[1]}]
     if sub == "compose":
         return parse_compose(rest, cwd)
     return []
+
+
+def enrich_entry(entry: dict) -> dict:
+    """Дополняет запись Docker-ресурса immutable ID образа, если docker доступен."""
+    if entry.get("kind") != "image" or entry.get("id") or not entry.get("ref"):
+        return entry
+    if shutil.which("docker") is None:
+        return entry
+    try:
+        r = subprocess.run(
+            [
+                "docker",
+                "image",
+                "inspect",
+                "--format",
+                '{{.Id}}|{{index .Config.Labels "duty.task"}}',
+                str(entry["ref"]),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return entry
+    if r.returncode != 0:
+        return entry
+    parts = r.stdout.strip().split("|", 1)
+    image_id = parts[0].strip()
+    if image_id.startswith("sha256:"):
+        entry = {**entry, "id": image_id}
+    if len(parts) == 2 and parts[1] not in ("", "<no value>"):
+        entry = {**entry, "task_label": parts[1]}
+    return entry
 
 
 def parse_command(command: str, cwd: str | Path, output: str = "") -> list[dict]:

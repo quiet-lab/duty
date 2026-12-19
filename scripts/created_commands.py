@@ -436,6 +436,17 @@ def scan_docker_args(
     return positional, options, labels
 
 
+def parse_docker_build(rest: list[str]) -> list[dict]:
+    _, options, labels = scan_docker_args(rest, DOCKER_BUILD_VALUE_OPTS)
+    entries = []
+    for ref in option_value(options, ("-t", "--tag")):
+        entry = {"kind": "image", "ref": ref}
+        if labels:
+            entry["labels"] = labels
+        entries.append(entry)
+    return entries
+
+
 def parse_docker(args: list[str], cwd: Path, compose_tool: bool = False) -> list[dict]:
     if compose_tool:
         return parse_compose(args, cwd)
@@ -502,6 +513,8 @@ def parse_docker(args: list[str], cwd: Path, compose_tool: bool = False) -> list
             if labels:
                 entry["labels"] = labels
             return [entry]
+        if sub in ("build", "bake"):
+            return parse_docker_build(rest)
         return []
     sub, rest = words[0], words[1:]
     if sub in ("run", "create"):
@@ -514,14 +527,7 @@ def parse_docker(args: list[str], cwd: Path, compose_tool: bool = False) -> list
             entry["labels"] = labels
         return [entry]
     if sub == "build":
-        pos, options, labels = scan_docker_args(rest, DOCKER_BUILD_VALUE_OPTS)
-        entries = []
-        for ref in option_value(options, ("-t", "--tag")):
-            entry = {"kind": "image", "ref": ref}
-            if labels:
-                entry["labels"] = labels
-            entries.append(entry)
-        return entries
+        return parse_docker_build(rest)
     if sub == "tag" and len(rest) >= 2:
         return [{"kind": "image", "ref": rest[1]}]
     if sub == "compose":

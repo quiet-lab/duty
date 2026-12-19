@@ -224,6 +224,17 @@ class Hook(Base):
         )
         self.assertEqual(self.rows()[-1]["dir"], str(self.repo))
 
+    def test_docker_buildx_build(self) -> None:
+        self.post("docker buildx build -t reg/app:1 .")
+        self.post("docker buildx build --tag reg/app:2 --label duty.task=tsk .")
+        self.assertEqual(
+            [(r["kind"], r.get("ref"), r.get("labels")) for r in self.rows()],
+            [
+                ("image", "reg/app:1", None),
+                ("image", "reg/app:2", {"duty.task": "tsk"}),
+            ],
+        )
+
     def test_duplicate_not_written(self) -> None:
         self.post("docker run --name c1 alpine")
         self.post("docker run --name c1 alpine")

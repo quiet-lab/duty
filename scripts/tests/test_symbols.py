@@ -549,14 +549,15 @@ class SymbolsTest(unittest.TestCase):
         log = (self.dir / "herdr.log").read_text(encoding="utf-8")
         self.assertRegex(log, r"\bw\d+\t")
 
-    def test_start_worker_role_has_no_parent(self) -> None:
+    def test_start_worker_role_passes_parent(self) -> None:
+        """DUTY_ROLE=worker больше не отменяет --parent: родитель передаётся всегда."""
         self.project_config(["🦊"])
         r = self.start_task(HERDR_WORKSPACE_ID="w1", DUTY_ROLE="worker")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         calls = self.create_calls()
         self.assertEqual(len(calls), 1, calls)
-        self.assertNotIn("--parent", calls[0])
-        self.assertIn("вложенность один уровень", r.stderr)
+        self.assertIn("--parent\tw1\t", calls[0])
+        self.assertNotIn("вложенность один уровень", r.stderr)
 
     def test_start_without_workspace_id_warns(self) -> None:
         self.project_config(["🦊"])

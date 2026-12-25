@@ -833,16 +833,17 @@ cmd_start() {
     [ -s "$task/brief.md" ] && [ -s "$task/rules.md" ] && [ -d "$task/runs" ] \
         || die "шаг 1: файлы задачи в $task не созданы"
 
-    # Шаг 2. Workspace. Дочерний workspace главной сессии (один уровень):
-    # --parent пробуется всегда, когда задан HERDR_WORKSPACE_ID и роль не worker;
-    # отказ herdr (флаг неизвестен, вложенность, родитель исчез) — повтор
-    # без флага с предупреждением; справка herdr не читается.
-    created="" create_rc=0 parent_skip=""
+    # Шаг 2. Workspace. --parent передаётся при любом заданном HERDR_WORKSPACE_ID,
+    # независимо от DUTY_ROLE; отказ herdr (флаг неизвестен, вложенность,
+    # родитель исчез) — ровно один повтор без флага с предупреждением и записью
+    # причины в служебный блок; неизвестный отказ останавливает запуск кодом 1.
+    created="" create_rc=0 parent_requested="" parent_outcome="" parent_skip=""
     if [ -z "${HERDR_WORKSPACE_ID:-}" ]; then
+        parent_requested='не задан (нет HERDR_WORKSPACE_ID)'
+        parent_outcome='не запрашивался'
         parent_skip="HERDR_WORKSPACE_ID не задан"
-    elif [ "${DUTY_ROLE:-}" = worker ]; then
-        parent_skip="запуск из workspace задачи (DUTY_ROLE=worker), вложенность один уровень"
     else
+        parent_requested="$HERDR_WORKSPACE_ID"
         created=$(create_workspace --parent "$HERDR_WORKSPACE_ID") || create_rc=$?
         if [ "$create_rc" -eq 0 ]; then
             :
@@ -851,6 +852,7 @@ cmd_start() {
             if [ "$create_rc" -eq 2 ] && [[ "$created" == *"unexpected argument '--parent'"* ]] \
                 || [ "$code" = workspace_parent_nested ] || [ "$code" = workspace_not_found ]; then
                 parent_skip="herdr отклонил --parent $HERDR_WORKSPACE_ID (${code:-${created%%$'\n'*}}), создан без родителя"
+                parent_outcome="отказ: ${code:-неизвестный аргумент --parent}"
             else
                 die "шаг 2: herdr workspace create: $created"
             fi
@@ -867,6 +869,20 @@ cmd_start() {
     pane=$(jq -er '.result.root_pane.pane_id' <<< "$created_json") || die "шаг 2: нет корневой панели: $created"
     herdr workspace list | jq -e --arg w "$ws" '.result.workspaces[] | select(.workspace_id == $w)' > /dev/null \
         || die "шаг 2: workspace $ws не виден в herdr workspace list"
+    # Если родитель был принят herdr (create с --parent завершился кодом 0),
+    # подтверждаем связь через публичный CLI — ответ workspace get созданного
+    # workspace; файлы и частные данные сервера не читаются.
+    if [ -z "$parent_skip" ] && [ -n "${HERDR_WORKSPACE_ID:-}" ]; then
+        parent_get_line=$(herdr workspace get "$ws" 2> /dev/null | grep -m1 '^{') || parent_get_line=''
+        parent_get=$(jq -r '.result.workspace.parent_workspace_id // ""' <<< "$parent_get_line" 2> /dev/null || echo '')
+        if [ -z "$parent_get" ]; then
+            parent_outcome='неподтверждённость связывания (ответ workspace get не раскрывает родителя)'
+        elif [ "$parent_get" = "$HERDR_WORKSPACE_ID" ]; then
+            parent_outcome="подтверждён: $parent_get"
+        else
+            parent_outcome="расхождение: запрошен $HERDR_WORKSPACE_ID, получен $parent_get"
+        fi
+    fi
     # Символ herdr — только при пустом своём наборе и только если herdr его выдал;
     # цвет — всегда от herdr, а без него по правилу, токеном.
     herdr_symbol='' herdr_color='' send_color=''
@@ -911,7 +927,9 @@ cmd_start() {
 - workspace: \`$ws\`, метка \`$label\`
 - символ workspace: \`$symbol\`
 ${color_line:+$color_line
-}- проект: $project_line
+}- запрошенный родитель: \`$parent_requested\`
+- родитель установлен: \`$parent_outcome\`
+- проект: $project_line
 - конфигурация: $config_line
 - панель агента: \`$pane\`
 - агент herdr и сессия Claude: \`$name\`, модель \`$model\`

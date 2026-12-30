@@ -187,15 +187,63 @@ CASES: dict[str, tuple[list[str], list[str]]] = {
             "herdr tab create --workspace w1",
             "herdr pane run p1 'make'",
             "herdr pane send p1 text",
+            "herdr pane send-text p1 text",
+            "herdr pane send-keys p1 enter",
+            "herdr pane send_input p1 text",
+            "herdr agent send-keys w1:p1 enter",
+            "herdr agent send-keys w1:p1",
             "cd x && herdr pane run p1 y",
+            "cd x && herdr pane send-text p1 y",
         ],
         [
             "herdr tab close w1:t3",
             "herdr tab list",
             "herdr pane wait-output p1 --match 'tab create'",
             "herdr notification show x",
+            "herdr agent get w1:p1",
+            "herdr agent list",
+            "herdr agent wait w1:p1",
+            "herdr agent explain",
+            "herdr agent prompt w1:p1 'текст'",
+            "herdr pane list",
+            "herdr pane read p1",
+            "herdr workspace list",
             "bash /plug/scripts/tab-run.sh x -- ssh host cmd",
             "bash /plug/scripts/tab-run.sh x --cwd d -- 'make test && echo done'",
+        ],
+    ),
+    "herdr-input-guard": (
+        [
+            "herdr pane input-guard acquire w1:p1 q1",
+            "herdr pane input-guard adopt w1:p1 q1",
+            "herdr pane input-guard release w1:p1 q1",
+            "herdr pane input-guard detach w1:p1 q1",
+            "herdr pane input-guard status w1:p1",
+            "herdr pane input-guard clear w1:p1",
+        ],
+        [
+            "herdr pane list",
+            "herdr agent get w1:p1",
+            "herdr pane read p1",
+        ],
+    ),
+    "herdr-force": (
+        [
+            "herdr agent prompt w1:p1 --force 'текст'",
+            "herdr agent prompt w1:p1 --force=true 'текст'",
+            "herdr pane run p1 --force make",
+            "herdr pane run p1 --force=true make",
+            "herdr pane send p1 --force text",
+            "herdr pane send-text p1 --force text",
+            "herdr pane send-keys p1 --force enter",
+            "herdr pane send_input p1 --force text",
+            "herdr agent send-keys w1:p1 --force enter",
+        ],
+        [
+            "herdr agent get w1:p1",
+            "herdr agent prompt w1:p1 'текст'",
+            "herdr pane list",
+            'herdr notification show "не используй --force"',
         ],
     ),
     "secret-file": (
@@ -484,6 +532,102 @@ class ForbidTest(unittest.TestCase):
         ):
             done = self.run_hook(payload, "worker")
             self.assertEqual((done.returncode, done.stdout), (0, ""))
+
+
+class HerdrInputTest(unittest.TestCase):
+    """Запреты ввода herdr для воркера: send-варианты, input-guard, `--force`."""
+
+    def test_denied_in_nested_contexts(self) -> None:
+        for command, key in (
+            ("cd x && herdr pane send-text p1 y", "herdr"),
+            ("herdr pane send-text p1 y && echo ok", "herdr"),
+            ("bash -c 'herdr pane send-keys p1 enter'", "herdr"),
+            ("bash -c 'herdr agent send-keys w1:p1 enter'", "herdr"),
+            ("eval 'herdr pane send_input p1 text'", "herdr"),
+            ("echo $(herdr pane send-text p1 y)", "herdr"),
+            ("echo `herdr pane send-keys p1 enter`", "herdr"),
+            ("find . -exec herdr pane send-text p1 y \\;", "herdr"),
+            ("printf '%s\\n' p1 | xargs herdr pane send-keys", "herdr"),
+            (
+                "bash /p/scripts/tab-run.sh x -- herdr pane send-text p1 y",
+                "herdr",
+            ),
+            ("cd x && herdr pane input-guard status w1:p1", "herdr-input-guard"),
+            ("bash -c 'herdr pane input-guard release w1:p1 q1'", "herdr-input-guard"),
+            ("echo $(herdr pane input-guard clear w1:p1)", "herdr-input-guard"),
+            (
+                "find . -exec herdr pane input-guard acquire w1:p1 q1 \\;",
+                "herdr-input-guard",
+            ),
+            ("cd x && herdr agent prompt w1:p1 --force 'текст'", "herdr-force"),
+            ("bash -c 'herdr pane run p1 --force make'", "herdr-force"),
+            ("echo $(herdr agent prompt w1:p1 --force=true 'текст')", "herdr-force"),
+            ("find . -exec herdr pane send-text p1 --force y \\;", "herdr-force"),
+            ("printf '%s\\n' p1 | xargs herdr pane send-keys --force", "herdr-force"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(forbid.check(command, CFG), key, command)
+
+    def test_read_only_stays_allowed(self) -> None:
+        for command in (
+            "herdr agent get w1:p1",
+            "herdr agent list",
+            "herdr agent wait w1:p1",
+            "herdr pane list",
+            "herdr agent explain",
+            "herdr pane read p1",
+            "herdr workspace list",
+            "herdr notification show x",
+            "herdr agent prompt w1:p1 'текст'",
+            "bash -c 'herdr agent get w1:p1'",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(forbid.check(command, CFG), command)
+
+    def test_force_not_triggered_outside_input_forms(self) -> None:
+        # другие команды herdr без --force не задеваются
+        for command in (
+            "herdr agent get w1:p1",
+            "herdr pane list",
+            "herdr agent prompt w1:p1 'текст'",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(forbid.check(command, CFG), command)
+        # `--force` внутри строкового литерала — не флаг
+        self.assertIsNone(
+            forbid.check('herdr notification show "не используй --force"', CFG)
+        )
+        self.assertIsNone(
+            forbid.check("herdr agent prompt w1:p1 'не используй --force'", CFG)
+        )
+        # принудительный push — прежнее правило git-force, не herdr
+        self.assertEqual(forbid.check("git push --force origin b", CFG), "git-force")
+
+    def test_switch_disables_new_denials(self) -> None:
+        cfg = settings_for("schema = 1\n[forbid]\nherdr_direct = false\n")
+        for command in (
+            "herdr pane send-text p1 text",
+            "herdr pane send-keys p1 enter",
+            "herdr pane send_input p1 text",
+            "herdr agent send-keys w1:p1 enter",
+            "herdr pane input-guard acquire w1:p1 q1",
+            "herdr agent prompt w1:p1 --force 'текст'",
+            "herdr pane run p1 --force=true make",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(forbid.check(command, cfg), command)
+
+    def test_deny_text_names_rule_without_command(self) -> None:
+        secret = "hunter2"
+        for key in ("herdr", "herdr-input-guard", "herdr-force"):
+            with self.subTest(key=key):
+                text = forbid.deny_text(key, CFG)
+                self.assertNotIn("{", text)
+                self.assertNotIn(secret, text)
+        self.assertIn("input-guard", forbid.deny_text("herdr-input-guard", CFG))
+        self.assertIn("--force", forbid.deny_text("herdr-force", CFG))
+        done = forbid.check(f"herdr pane send-text p1 {secret}", CFG)
+        self.assertEqual(done, "herdr")
 
 
 class RmResultsTest(unittest.TestCase):

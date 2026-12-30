@@ -462,16 +462,17 @@ class NudgeAndStartTest(Base):
         counter = itertools.count()
         escalated: list[str] = []
         real_finished = ar.supervise_finished
+        real_escalate = ar.supervise_escalate
+        real_reconcile = ar.reconcile_and_drive_deliveries
         ar.supervise_finished = lambda name: next(counter) >= 3
         ar.supervise_escalate = lambda *a, **k: escalated.append(a[0]) or 0
         ar.reconcile_and_drive_deliveries = lambda *a, **k: 0
+        # Подмены снимаются исходными значениями: иначе они текут в другие тесты.
         self.addCleanup(setattr, ar, "supervise_finished", real_finished)
-        self.addCleanup(setattr, ar, "supervise_escalate", ar.supervise_escalate)
+        self.addCleanup(setattr, ar, "supervise_escalate", real_escalate)
+        self.addCleanup(setattr, ar, "reconcile_and_drive_deliveries", real_reconcile)
         args = SimpleNamespace(nudges=2, quantum_ms=1000, nudge_timeout_ms=1000)
-        try:
-            self.assertEqual(ar.supervise_loop("kid", args), 0)
-        finally:
-            ar.supervise_finished = real_finished
+        self.assertEqual(ar.supervise_loop("kid", args), 0)
         self.assertEqual(escalated, [], "отложенное подталкивание не эскалируется")
         record = ar.read_json(ar.agents_dir() / "kid.json")
         self.assertNotEqual(record.get("status"), "failed")
@@ -1130,6 +1131,157 @@ class EmitEventTest(Base):
         self.make_event("e1")
         self.make_event("e2")
         self.assertNotEqual(self.event("e1")["delivery_id"], self.event("e2")["delivery_id"])
+
+
+class ReviewFixesTest(Base):
+    """Правки по независимому ревью: владелец повтора, FIFO, guard-состояния."""
+
+    def start_agent(self, name: str = "kid", *, no_supervise: bool = False):
+        self.write(
+            "agent_list.json",
+            json.dumps(
+                {
+                    "result": {
+                        "agents": [
+                            {"name": name, "workspace_id": "w9", "pane_id": "w9:p2", "agent": "pi", "interactive_ready": True}
+                        ]
+                    }
+                }
+            ),
+        )
+        task = self.root / "task.md"
+        task.write_text("задача", encoding="utf-8")
+        args = SimpleNamespace(
+            name=name,
+            model="m",
+            thinking="low",
+            task=str(task),
+            report=None,
+            role="worker",
+            cwd=None,
+            parent="w1",
+            symbol="X",
+            start_timeout_ms=1000,
+            no_supervise=no_supervise,
+        )
+        return ar.cmd_start(args)
+
+    def test_unset_socket_path_keeps_attempted_event_drivable(self) -> None:
+        """B1: без HERDR_SOCKET_PATH событие со структурной доставкой не теряется."""
+        server = self.start_server()
+        self.make_event("e1")
+        self.deliver("e1")
+        self.assertEqual(self.event("e1")["delivery_state"], "queued")
+        self.assertTrue(self.event("e1")["structured_attempted"])
+        os.environ.pop("HERDR_SOCKET_PATH", None)
+        self.deliver("e1")
+        event = self.event("e1")
+        self.assertEqual(event["delivery_state"], "pending")
+        self.assertEqual(event["deferred_reason"], "herdr_socket_unreachable")
+        self.assertTrue(ar.is_drivable(event), "событие остаётся в обходе владельца повтора")
+        self.assertEqual(self.legacy_prompts(), [], "ни одного legacy-вызова")
+        self.assertEqual(self.manual_notifications(), [], "ложного уведомления оператору нет")
+        self.assertEqual(len(server.outbox), 1, "запись в outbox не тронута")
+
+    def test_launch_blocked_spawns_supervise(self) -> None:
+        """B2: у отложенного стартового промпта есть владелец повтора."""
+        self.start_server(guard={"state": "active"})
+        self.assertEqual(self.start_agent(no_supervise=False), 0)
+        record = ar.read_json(ar.agents_dir() / "kid.json")
+        self.assertEqual(record["status"], "launch_blocked")
+        self.assertTrue(self.spawned, "сторож запущен")
+        self.assertEqual(self.spawned[0][-2:], ["supervise", "kid"])
+
+    def test_supervise_delivers_pending_prompt_without_nudge(self) -> None:
+        """B2: сторож не подталкивает, пока стартовый промпт не доставлен."""
+        server = self.start_server(guard={"state": "active"})
+        self.start_agent(no_supervise=True)
+        self.assertEqual(ar.read_json(ar.agents_dir() / "kid.json")["status"], "launch_blocked")
+        proc = self.cli_popen("supervise", "kid", "--nudges", "1", "--quantum-ms", "200", "--nudge-timeout-ms", "500")
+
+        def stop() -> None:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+
+        self.addCleanup(stop)
+        self.wait_for(
+            lambda: any("стартовый промпт ещё не доставлен" in line for line in self._supervise_log()),
+            "сторож отметил неотправленный промпт",
+        )
+        self.assertEqual(self.legacy_prompts(), [], "подталкивание не отправлялось")
+        server.guard = None
+        self.wait_for(lambda: len(self.legacy_prompts()) == 1, "промпт доставлен одним agent prompt")
+        prompt = self.legacy_prompts()[0]
+        self.assertIn("Прочитай файл задачи целиком", prompt[3])
+        self.assertNotIn(ar.NUDGE_TEXT, prompt[3], "вместо задачи не пришёл служебный nudge")
+        self.wait_for(
+            lambda: (ar.read_json(ar.agents_dir() / "kid.json") or {}).get("pending_prompt") is None,
+            "pending_prompt очищен после отправки",
+        )
+        record = ar.read_json(ar.agents_dir() / "kid.json")
+        self.assertEqual(record["status"], "working")
+
+    def _supervise_log(self) -> list[str]:
+        path = ar.agents_dir() / "kid.supervise.log"
+        if not path.exists():
+            return []
+        return path.read_text(encoding="utf-8").splitlines()
+
+    def test_sweep_delivers_in_fifo_order(self) -> None:
+        """Z4: новое событие не обгоняет старые `pending` того же родителя."""
+        self.start_server(prompt_status_supported=False, guard_supported=False)
+        self.make_event("a1")
+        self.make_event("b2")
+        self.deliver("b2", sweep=True)
+        prompts = self.legacy_prompts()
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("--ack a1", prompts[0][3], "сначала более старое событие")
+        self.assertIn("--ack b2", prompts[1][3], "затем новое")
+
+    def test_nudge_deferred_on_cancelled_inflight(self) -> None:
+        """Z3: отмена посылки гейтом — ожидание пользователя, а не сбой агента."""
+        self.start_server()
+        self.write("prompt_mode", "input_guard_cancelled_inflight")
+        outcome, detail = ar.nudge_child("w1:p1", 1000)
+        self.assertEqual(outcome, "deferred")
+        self.assertIn("input_guard_cancelled_inflight", detail)
+
+    def test_status_sync_skips_while_parent_lock_is_busy(self) -> None:
+        """AD-37: синхронизация статуса в `events`/`list` не блокирует и не пишет."""
+        server = self.start_server()
+        self.make_event("e1")
+        self.deliver("e1")
+        self.assertEqual(self.event("e1")["delivery_state"], "queued")
+        server.outbox[self.event("e1")["delivery_id"]]["status"] = "persisted"
+        with ar.parent_lock("w1", blocking=True):
+            started = time.monotonic()
+            synced = ar.sync_event_status(self.event("e1"), ar.event_path_for("e1"))
+            self.assertLess(time.monotonic() - started, 1.0, "без ожидания лока")
+        self.assertEqual(synced["delivery_state"], "queued", "лок занят — показано локальное состояние")
+        self.assertEqual(self.event("e1")["delivery_state"], "queued", "файл не переписан")
+        ar.sync_event_status(self.event("e1"), ar.event_path_for("e1"))
+        self.assertEqual(self.event("e1")["delivery_state"], "persisted", "после освобождения лока статус синхронизирован")
+
+    def test_reconcile_survives_broken_herdr_call(self) -> None:
+        """Z6: сбой одного события не прерывает обход владельца повтора."""
+        self.start_server(prompt_status_supported=False, guard_supported=False)
+        self.make_event("a1")
+        self.make_event("b2")
+        real = ar.parent_agent_pane
+        calls = itertools.count()
+
+        def flaky(parent):
+            if next(calls) == 0:
+                raise RuntimeError("herdr agent list сломан")
+            return real(parent)
+
+        ar.parent_agent_pane = flaky
+        self.addCleanup(setattr, ar, "parent_agent_pane", real)
+        self.deliver(pending=True, parent="w1")
+        first = self.event("a1")
+        self.assertIn("сломан", first.get("delivery_error", ""))
+        self.assertEqual(self.event("b2")["delivery_state"], "submitted_unconfirmed", "второе событие доставлено")
 
 
 if __name__ == "__main__":

@@ -531,6 +531,11 @@ def cmd_start(args) -> int:
                 f"status=launch_blocked\nreason={blocked_reason}\n"
                 f"event={events_dir() / (name + '.json')}"
             )
+            # Владелец повтора для `pending_prompt` — сторож: его проход
+            # reconcile доставит промпт, когда guard снимется и агент станет
+            # idle. Подталкивание при неотправленном промпте сторож не делает.
+            if not args.no_supervise:
+                spawn_detached([sys.executable, "-I", str(SCRIPT), "supervise", name])
             return 0
         record["status"] = "working"
         atomic_json(record_path, record)
@@ -759,6 +764,11 @@ def nudge_child(pane: str, timeout_ms: int) -> tuple[str, str]:
     code, message = herdr_prompt.cli_error_code(sent.stderr, sent.stdout)
     if code in LEGACY_DEFER_CODES:
         return "deferred", f"{code}: {message}"
+    if code == "input_guard_cancelled_inflight":
+        # Гейт закрылся во время посылки: ребёнок ждёт пользователя. Это не
+        # сбой агента — эскалации в `failed` быть не должно; повтора здесь
+        # нет (текст мог частично остаться в редакторе).
+        return "deferred", f"{code}: {message}"
     return "problem", f"agent prompt код {sent.returncode}: {message}"
 
 
@@ -842,6 +852,12 @@ def supervise_loop(name: str, args) -> int:
             return supervise_escalate(name, record, "failed", "агент исчез из herdr без finish", stalls, None)
         status = info.get("agent_status")
         current = status
+        if record.get("pending_prompt"):
+            # Стартовый промпт ещё не доставлен: подталкивать нельзя — вместо
+            # задачи ребёнок получил бы служебный текст. Доставку ведёт
+            # владелец повтора в начале цикла (`drive_pending_prompts`).
+            supervise_log(name, "стартовый промпт ещё не доставлен — подталкивание не выполняется")
+            continue
         if status in ("idle", "done"):
             pending = pending_children(str(record.get("workspace") or ""), name)
             if pending:
@@ -1140,10 +1156,16 @@ def deliver_locked(name: str, *, timeout_ms: int = 600000) -> int:
         return save_delivery_error(path, event, "agent родительского workspace не найден")
     attempted = bool(event.get("structured_attempted"))
     if not socket_configured():
-        # Сокет не настроен: structured-отправка невозможна в принципе
-        # (без успешного probe `queue: true` не отправляется никогда).
+        # Сокет не настроен в этом процессе: structured-отправка невозможна
+        # в принципе (без успешного probe `queue: true` не отправляется
+        # никогда). Для уже начатой структурной доставки probe недоступен —
+        # состояние outbox неизвестно, поэтому событие остаётся `pending` и
+        # drivable: `needs_manual` здесь был бы ложной необратимой тревогой
+        # (запись в outbox жива и доставится Herdr'ом).
         if attempted:
-            return mark_needs_manual(path, event, STRUCTURED_GONE_MESSAGE)
+            return defer_event(
+                path, event, "herdr_socket_unreachable", "HERDR_SOCKET_PATH не задан", pending=True
+            )
         return deliver_legacy(path, event, pane)
     try:
         probe = herdr_prompt.prompt_status(
@@ -1169,7 +1191,9 @@ def sync_event_status(event: dict, path: Path) -> dict:
     """Короткая синхронизация локальных полей из `agent.prompt_status`.
 
     Только чтение сокета (срок 1 с) и запись локального файла: никаких
-    отправок и никакой блокировки при недоступном сокете.
+    отправок и никакой блокировки при недоступном сокете. Запись файла
+    выполняется под per-parent `LOCK_NB`: лок занят доставщиком — показывается
+    последнее локальное состояние.
     """
     if not event.get("structured_attempted") or not event.get("delivery_id"):
         return event
@@ -1177,17 +1201,23 @@ def sync_event_status(event: dict, path: Path) -> dict:
         return event
     if not socket_configured():
         return event
-    try:
-        result = herdr_prompt.prompt_status(
-            None, str(event.get("delivery_id")), timeout_s=SYNC_SOCKET_TIMEOUT_S
-        )
-    except (herdr_prompt.HerdrRpcError, herdr_prompt.HerdrTransportError):
+    parent = event.get("parent")
+    if not parent:
         return event
-    entry = result.get("entry")
-    if not isinstance(entry, dict) or not entry.get("status"):
-        return event
-    apply_structured_status(path, event, str(entry["status"]), event.get("delivered_to"))
-    return read_json(path) or event
+    with parent_lock(parent, blocking=False) as acquired:
+        if not acquired:
+            return event
+        try:
+            result = herdr_prompt.prompt_status(
+                None, str(event.get("delivery_id")), timeout_s=SYNC_SOCKET_TIMEOUT_S
+            )
+        except (herdr_prompt.HerdrRpcError, herdr_prompt.HerdrTransportError):
+            return event
+        entry = result.get("entry")
+        if not isinstance(entry, dict) or not entry.get("status"):
+            return event
+        apply_structured_status(path, event, str(entry["status"]), event.get("delivered_to"))
+        return read_json(path) or event
 
 
 def drive_pending_prompts(parent) -> int:
@@ -1260,7 +1290,13 @@ def reconcile_parent_locked(parent, *, timeout_ms: int = 600000) -> int:
         event = read_json(path)
         if not event or not is_drivable(event):
             continue
-        deliver_locked(path.stem, timeout_ms=timeout_ms)
+        try:
+            deliver_locked(path.stem, timeout_ms=timeout_ms)
+        except Exception as error:  # noqa: BLE001 — сбой одного события не прерывает обход
+            try:
+                save_delivery_error(path, event, f"проход владельца повтора: {error}")
+            except Exception:
+                pass
         driven += 1
     drive_pending_prompts(parent)
     return driven
@@ -1294,7 +1330,10 @@ def reconcile_and_drive_deliveries(parent_filter=None, *, timeout_ms: int = 6000
         with parent_lock(parent, blocking=False) as acquired:
             if not acquired:
                 continue  # этого родителя уже обслуживает другой процесс
-            driven += reconcile_parent_locked(parent, timeout_ms=timeout_ms)
+            try:
+                driven += reconcile_parent_locked(parent, timeout_ms=timeout_ms)
+            except Exception:  # noqa: BLE001 — сбой одного родителя не прерывает проход
+                continue
     return driven
 
 
@@ -1314,10 +1353,21 @@ def cmd_deliver(args) -> int:
     with parent_lock(parent, blocking=True) as acquired:
         if not acquired:
             return 0
-        code = deliver_locked(name, timeout_ms=args.timeout_ms)
-        if args.sweep:
-            reconcile_parent_locked(parent, timeout_ms=args.timeout_ms)
-    return code
+        try:
+            if args.sweep:
+                # FIFO: сначала старые `pending` того же родителя, затем новое
+                # событие — оно входит в отсортированный обход `finished_at`.
+                reconcile_parent_locked(parent, timeout_ms=args.timeout_ms)
+                return 0
+            return deliver_locked(name, timeout_ms=args.timeout_ms)
+        except Exception as error:  # noqa: BLE001 — диагностика вместо traceback
+            current = read_json(event_path_for(name))
+            if current:
+                try:
+                    save_delivery_error(event_path_for(name), current, f"доставка: {error}")
+                except Exception:
+                    pass
+            return 1
 
 
 def cmd_events(args) -> int:

@@ -769,6 +769,10 @@ structured-события `delivered_at` ставится только при `p
 `herdr pane input-guard status/release/clear`; повтор недоставленного —
 `agent-run.py deliver --pending [--parent <workspace>]`, в том числе из
 внешнего периодического запуска, когда супервизор duty не живёт постоянно.
+Внешнему планировщику нужны те же переменные окружения, что и оснастке:
+`HERDR_SOCKET_PATH` (путь к сокету Herdr) — без него структурная доставка
+невозможна, событие остаётся `pending` с `deferred_reason`
+`herdr_socket_unreachable`, а уже принятые в outbox записи не трогаются.
 
 **Частичное обновление.** Guard и outbox — свойства Herdr и integration;
 `duty` подстраивается под то, что отвечает probe:

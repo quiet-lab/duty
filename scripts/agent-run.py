@@ -1055,6 +1055,9 @@ def deliver_structured(path: Path, event: dict, pane: str, probe: dict) -> int:
     current["delivery_body"] = event.get("delivery_body") or current.get("delivery_body")
     current["delivery_state"] = "pending"
     current["delivered_at"] = None
+    # Панель получателя известна уже на enqueue: она нужна `events`/`list`
+    # для `agent.prompt_status { pane_id, delivery_id }`.
+    current.setdefault("delivered_to", pane)
     atomic_json(path, current)
     metadata = {"event_name": str(current.get("name") or ""), "source": "duty"}
     if current.get("task_id"):
@@ -1209,7 +1212,9 @@ def sync_event_status(event: dict, path: Path) -> dict:
             return event
         try:
             result = herdr_prompt.prompt_status(
-                None, str(event.get("delivery_id")), timeout_s=SYNC_SOCKET_TIMEOUT_S
+                event.get("delivered_to") or None,
+                str(event.get("delivery_id")),
+                timeout_s=SYNC_SOCKET_TIMEOUT_S,
             )
         except (herdr_prompt.HerdrRpcError, herdr_prompt.HerdrTransportError):
             return event

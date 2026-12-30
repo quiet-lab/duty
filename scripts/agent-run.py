@@ -21,10 +21,19 @@ workspace. Ожидания завершения в команде start нет.
   events [--parent <workspace>] [--all] [--json] [--ack <имя>]
   list [--json]
   close <имя>
+  deliver <имя> [--timeout-ms <мс>]
+  deliver --pending [--parent <workspace>] [--timeout-ms <мс>]
 
 Состояние: `<корень>/.labs/.state/{agents,events}/`; отчёт по умолчанию —
 `<корень>/.labs/reports/<имя>/report.md`. Корень состояния можно задать
 переменной окружения `AGENT_RUN_ROOT` (изоляция фальшивых прогонов).
+
+Доставка события родителю: сначала read-only probe `agent.prompt_status` по
+сокету Herdr (`scripts/herdr_prompt.py`); структурная ветка кладёт запись в
+durable outbox (`agent.prompt` с `queue: true`, идемпотентно по
+`(pane_id, delivery_id)`), legacy-ветка — один `herdr agent prompt` после
+проверки guard/`blocked`. Откат на legacy после начала структурной доставки
+запрещён (sticky-флаг `structured_attempted` в файле события).
 
 Надзор за остановкой без `finish`: `start` запускает отдельного сторожа
 `supervise <имя>`. Сторож ждёт события состояния агента (`herdr agent wait`)
@@ -36,6 +45,7 @@ workspace. Ожидания завершения в команде start нет.
 """
 
 import argparse
+import contextlib
 import fcntl
 import importlib.util
 import json
@@ -44,6 +54,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location(
@@ -51,6 +62,12 @@ _spec = importlib.util.spec_from_file_location(
 )
 dutylib = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(dutylib)
+
+_hp_spec = importlib.util.spec_from_file_location(
+    "herdr_prompt", Path(__file__).with_name("herdr_prompt.py")
+)
+herdr_prompt = importlib.util.module_from_spec(_hp_spec)
+_hp_spec.loader.exec_module(herdr_prompt)
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 SCRIPT = Path(__file__).resolve()
@@ -63,6 +80,60 @@ NUDGE_TEXT = (
     "Если работа закончена — запиши отчёт и вызови finish; "
     "если не закончена — продолжай работу."
 )
+
+# --- доставка событий (§7.2–7.5 final.md) -----------------------------------
+
+#: Состояния доставки события.
+DELIVERY_STATES = (
+    "pending",
+    "queued",
+    "inflight",
+    "in_memory",
+    "persisted",
+    "submitted_unconfirmed",
+    "needs_manual",
+)
+
+#: Состояния, которые владелец повтора имеет право двигать дальше. Всё
+#: остальное (`persisted`, `submitted_unconfirmed`, `needs_manual`) не
+#: пересылается автоматически никогда.
+AUTO_STATES = ("pending", "queued", "inflight", "in_memory")
+
+#: Поля доставки, которые `emit_event` обязан сохранить при перезаписи
+#: файла события (второй `delivery_id`, сброс sticky-флага и «оживление»
+#: `needs_manual`/`submitted_unconfirmed`/`persisted` недопустимы).
+PRESERVED_EVENT_FIELDS = (
+    "delivery_id",
+    "delivery_body",
+    "structured_attempted",
+    "delivery_state",
+    "delivery_quality",
+    "delivery_error",
+    "deferred_reason",
+    "queued_at",
+    "inflight_at",
+    "persisted_at",
+    "submitted_at",
+    "delivered_at",
+    "delivered_to",
+    "acknowledged_at",
+    "operator_notified_at",
+)
+
+#: Срок сокетных вызовов доставки (probe/enqueue) и короткой синхронизации
+#: в `events`/`list`.
+DELIVER_SOCKET_TIMEOUT_S = 5.0
+SYNC_SOCKET_TIMEOUT_S = herdr_prompt.PROBE_TIMEOUT_S
+
+#: Таймаут серверного ожидания `herdr agent prompt` в legacy-ветке.
+LEGACY_PROMPT_TIMEOUT_S = 30
+
+#: Предел однострочного legacy-текста (Pi сворачивает длинный ввод в
+#: плейсхолдер `[paste #N]`).
+LEGACY_BODY_LIMIT = 880
+
+#: Отказы legacy-отправки, после которых байт в PTY точно не записано.
+LEGACY_DEFER_CODES = ("agent_blocked", "input_guard_active")
 
 
 def project_root() -> Path:
@@ -100,6 +171,135 @@ def read_json(path: Path) -> dict | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
         return None
+
+
+def now_utc() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def event_path_for(name: str) -> Path:
+    return events_dir() / f"{name}.json"
+
+
+def is_final(event: dict) -> bool:
+    """Финальное ли событие по старому правилу (`delivered_at`/`acknowledged_at`).
+
+    Для structured доставки `delivered_at` появляется только при
+    подтверждённом `persisted`, поэтому `queued`/`inflight`/`in_memory`
+    финальными не считаются и владелец повтора следит за ними до
+    `persisted`, не пересылая заново.
+    """
+    return bool(event.get("acknowledged_at") or event.get("delivered_at"))
+
+
+def is_drivable(event: dict) -> bool:
+    """Можно ли владельцу повтора трогать событие.
+
+    Явные состояния `persisted`/`submitted_unconfirmed`/`needs_manual` не
+    пересылаются никогда. Legacy-совместимость: только для старых событий,
+    у которых поля `delivery_state` в JSON вообще нет.
+    """
+    if event.get("acknowledged_at"):
+        return False
+    state = event.get("delivery_state")
+    if state is None:
+        return event.get("delivered_at") is None
+    return state in AUTO_STATES
+
+
+def parent_safe_key(parent) -> str:
+    """Безопасное имя файла лока из идентификатора родителя."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(parent)) or "unknown"
+
+
+def parent_lock_path(parent) -> Path:
+    """Per-parent лок доставки; глобальный `events/.deliver.lock` не используется."""
+    return events_dir() / f".deliver-{parent_safe_key(parent)}.lock"
+
+
+@contextlib.contextmanager
+def parent_lock(parent, *, blocking: bool):
+    """Лок доставки одного родителя.
+
+    `blocking=True` — ждать (detached-воркер и ручной `deliver <имя>`);
+    `blocking=False` — занято, значит выйти немедленно (проходы
+    `reconcile` из `supervise_loop`, `events`/`list`, detached-воркера и
+    `deliver --pending`).
+    """
+    path = parent_lock_path(parent)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def canonical_body(event: dict, event_path: Path) -> str:
+    """Детерминированный текст события для модели (чистая функция полей).
+
+    Зависит только от сохранённых полей события (`name`, статус, `report`,
+    `summary`, полный `delivery_id`, путь к файлу события) — ни `time.now()`,
+    ни `uuid`, ни `random` внутри текста нет, поэтому повторный enqueue
+    даёт побайтово то же тело и не попадает в `delivery_conflict`.
+    """
+    name = str(event.get("name") or "")
+    summary = str(event.get("summary") or "").strip()
+    lines = [
+        "[автоматическое сообщение от дочернего агента / системы duty — не ввод пользователя]",
+        f"Событие duty: агент {name} завершился ({event.get('status')}).",
+        f"Отчёт: {event.get('report') or ''}",
+        f"Сводка: {summary}" if summary else "Сводка: (пусто)",
+        f"Полный текст события: {event_path}",
+        f"delivery_id: {event.get('delivery_id') or ''}",
+        f"Подтвердить получение: python3 -I {SCRIPT} events --ack {name}",
+    ]
+    return "\n".join(lines)
+
+
+def legacy_body(event: dict, event_path: Path) -> str:
+    """Однострочный текст legacy-ветки (< 900 символов, без переводов строк)."""
+    name = str(event.get("name") or "")
+    tail = f" Полный текст: {event_path}."
+    text = (
+        "[автоматическое сообщение duty, не ввод пользователя] "
+        f"Событие duty: агент {name} завершился ({event.get('status')}). "
+        f"Отчёт: {event.get('report') or ''}. "
+        f"Сводка: {event.get('summary') or ''}."
+        f"{tail} "
+        f"Подтвердить: python3 -I {SCRIPT} events --ack {name}"
+    )
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > LEGACY_BODY_LIMIT:
+        keep = max(0, LEGACY_BODY_LIMIT - len(tail) - 1)
+        text = text[:keep].rstrip() + "…" + tail
+    if len(text) >= 900:  # страховка на сверхдлинный путь
+        text = text[:899]
+    return text
+
+
+def ensure_delivery_identity(event: dict, event_path: Path) -> dict:
+    """Присвоить `delivery_id`/`delivery_body` и сохранить до любого RPC."""
+    changed = False
+    if not event.get("delivery_id"):
+        event["delivery_id"] = str(uuid.uuid4())
+        changed = True
+    if not event.get("delivery_body"):
+        event["delivery_body"] = canonical_body(event, event_path)
+        changed = True
+    if changed:
+        atomic_json(event_path, event)
+    return event
 
 
 def herdr(args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess:
@@ -173,6 +373,27 @@ def child_prompt(name: str, role: str, task: Path, report: Path) -> str:
         f"python3 -I {SCRIPT} start <имя> --model <модель> --task <файл> --role <роль> --report <отчёт> --parent \"$HERDR_WORKSPACE_ID\"\n"
         "События о завершении подзадач придут сообщением; опрашивать и блокироваться не нужно."
     )
+
+
+def launch_blocked_reason(pane: str) -> str | None:
+    """Причина не отправлять стартовый промпт сейчас (`None` — можно слать).
+
+    Активный guard (`pane.input_guard.status`) или `agent_status == "blocked"`
+    означают открытый диалог/защищённую панель: промпт не отправляется и
+    сохраняется в `pending_prompt`.
+    """
+    guard = None
+    if socket_configured():
+        try:
+            guard = herdr_prompt.guard_status(pane, timeout_s=DELIVER_SOCKET_TIMEOUT_S)
+        except (herdr_prompt.HerdrTransportError, herdr_prompt.HerdrRpcError):
+            guard = None
+    if herdr_prompt.guard_active(guard):
+        return "input_guard_active"
+    info = agent_state(pane) or {}
+    if info.get("agent_status") == "blocked":
+        return "agent_blocked"
+    return None
 
 
 def cmd_start(args) -> int:
@@ -261,28 +482,56 @@ def cmd_start(args) -> int:
         if not ready:
             raise RuntimeError(f"агент {name!r} не стал interactive_ready за {wait_seconds}с")
         prompt = child_prompt(name, role, task, report)
-        sent = herdr(["pane", "send-text", pane, prompt], timeout=30)
-        if sent.returncode != 0:
-            raise RuntimeError((sent.stderr or sent.stdout).strip() or "herdr pane send-text завершился ошибкой")
-        time.sleep(3)
-        screen_result = herdr(["pane", "read", pane], timeout=30)
-        if screen_result.returncode != 0:
-            raise RuntimeError((screen_result.stderr or screen_result.stdout).strip() or "herdr pane read завершился ошибкой")
-        screen = screen_result.stdout
-        first_line = prompt.splitlines()[0]
-        last_line = prompt.strip().splitlines()[-1]
-        problems = []
-        if first_line not in screen:
-            problems.append("нет первой строки промпта")
-        if last_line not in screen:
-            problems.append("нет последней строки промпта")
-        if "[paste #" in screen:
-            problems.append("промпт свёрнут в плейсхолдер [paste #...]")
-        if problems:
-            raise RuntimeError("промпт не отображён на экране: " + "; ".join(problems))
-        submitted = herdr(["pane", "send-keys", pane, "enter"], timeout=30)
-        if submitted.returncode != 0:
-            raise RuntimeError((submitted.stderr or submitted.stdout).strip() or "herdr pane send-keys enter завершился ошибкой")
+        # Перед отправкой: активный guard или blocked — не слать промпт, не
+        # слать ctrl+c и не закрывать workspace; промпт целиком сохраняется
+        # в `pending_prompt` и доставляется владельцем повтора.
+        blocked_reason = launch_blocked_reason(pane)
+        if blocked_reason is None:
+            sent = herdr(["pane", "send-text", pane, prompt], timeout=30)
+            if sent.returncode != 0:
+                code, _ = herdr_prompt.cli_error_code(sent.stderr, sent.stdout)
+                if code == "input_guard_active":
+                    blocked_reason = "input_guard_active"
+                else:
+                    raise RuntimeError((sent.stderr or sent.stdout).strip() or "herdr pane send-text завершился ошибкой")
+        if blocked_reason is None:
+            time.sleep(3)
+            screen_result = herdr(["pane", "read", pane], timeout=30)
+            if screen_result.returncode != 0:
+                raise RuntimeError((screen_result.stderr or screen_result.stdout).strip() or "herdr pane read завершился ошибкой")
+            screen = screen_result.stdout
+            first_line = prompt.splitlines()[0]
+            last_line = prompt.strip().splitlines()[-1]
+            problems = []
+            if first_line not in screen:
+                problems.append("нет первой строки промпта")
+            if last_line not in screen:
+                problems.append("нет последней строки промпта")
+            if "[paste #" in screen:
+                problems.append("промпт свёрнут в плейсхолдер [paste #...]")
+            if problems:
+                raise RuntimeError("промпт не отображён на экране: " + "; ".join(problems))
+            submitted = herdr(["pane", "send-keys", pane, "enter"], timeout=30)
+            if submitted.returncode != 0:
+                code, _ = herdr_prompt.cli_error_code(submitted.stderr, submitted.stdout)
+                if code == "input_guard_active":
+                    blocked_reason = "input_guard_active"
+                else:
+                    raise RuntimeError(
+                        (submitted.stderr or submitted.stdout).strip() or "herdr pane send-keys enter завершился ошибкой"
+                    )
+        if blocked_reason is not None:
+            record["status"] = "launch_blocked"
+            record["pending_prompt"] = prompt
+            record["pending_prompt_state"] = "pending"
+            record["pending_prompt_reason"] = blocked_reason
+            atomic_json(record_path, record)
+            print(
+                f"name={name}\nworkspace={ws_id}\npane={pane}\nlabel={label}\nreport={report}\n"
+                f"status=launch_blocked\nreason={blocked_reason}\n"
+                f"event={events_dir() / (name + '.json')}"
+            )
+            return 0
         record["status"] = "working"
         atomic_json(record_path, record)
         if not args.no_supervise:
@@ -354,7 +603,7 @@ def emit_event(
         old = read_json(event_path) or {}
         if only_if_absent and old:
             return None
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        now = now_utc()
         event = {
             "name": name,
             "status": status,
@@ -366,12 +615,25 @@ def emit_event(
             "role": record.get("role"),
             "finished_at": now,
         }
-        if old.get("delivered_at"):
-            event["delivered_at"] = old["delivered_at"]
-        if old.get("acknowledged_at"):
-            event["acknowledged_at"] = old["acknowledged_at"]
+        # Поля доставки сохраняются при любой перезаписи: второй
+        # `delivery_id`, сброс sticky-флага `structured_attempted` и
+        # «оживление» `needs_manual`/`submitted_unconfirmed`/`persisted`
+        # недопустимы.
+        for field in PRESERVED_EVENT_FIELDS:
+            if field in old and old[field] is not None:
+                event[field] = old[field]
+        if not event.get("delivery_id"):
+            event["delivery_id"] = str(uuid.uuid4())
+        if not event.get("delivery_state"):
+            event["delivery_state"] = "pending"
+        if not event.get("delivery_body"):
+            event["delivery_body"] = canonical_body(event, event_path)
+        if event.get("delivery_state") == "pending":
+            event["delivered_at"] = None
         if extra:
             event.update(extra)
+        # Файл события с `delivery_id` на диске гарантированно раньше
+        # старта фонового доставщика и любого RPC.
         atomic_json(event_path, event)
         current = read_json(record_path) or record
         current["status"] = status
@@ -381,8 +643,8 @@ def emit_event(
             current.update(extra)
         atomic_json(record_path, current)
         record = current
-    if not event.get("delivered_at") and not event.get("acknowledged_at"):
-        spawn_detached([sys.executable, "-I", str(SCRIPT), "deliver", name])
+    if not is_final(event) and event.get("delivery_state") == "pending":
+        spawn_detached([sys.executable, "-I", str(SCRIPT), "deliver", name, "--sweep"])
     try:
         symbol = record.get("symbol") or ""
         herdr(["notification", "show", f"{symbol} {name}: {status}".strip(), "--body", summary or report, "--sound", "done"], timeout=5)
@@ -459,30 +721,45 @@ def pending_children(workspace: str, self_name: str) -> list[str]:
     return pending
 
 
-def nudge_child(pane: str, timeout_ms: int) -> str | None:
-    """Отправить подталкивание и подтвердить приём; `None` — принято."""
-    sent = herdr(["pane", "send-text", pane, NUDGE_TEXT], timeout=30)
-    if sent.returncode != 0:
-        return f"pane send-text код {sent.returncode}: {(sent.stderr or sent.stdout).strip()}"
-    submitted = herdr(["pane", "send-keys", pane, "enter"], timeout=30)
-    if submitted.returncode != 0:
-        return (
-            f"pane send-keys enter код {submitted.returncode}: "
-            f"{(submitted.stderr or submitted.stdout).strip()}; текст остался в редакторе"
-        )
-    waited = herdr(
-        ["agent", "wait", pane, "--until", "working", "--until", "blocked", "--timeout", str(timeout_ms)],
-        timeout=max(40, timeout_ms // 1000 + 15),
-    )
-    if waited.returncode != 0:
-        return (
-            f"после Enter нет working/blocked за {timeout_ms} мс "
-            f"(herdr agent wait код {waited.returncode}): {(waited.stderr or waited.stdout).strip()}"
-        )
+def nudge_child(pane: str, timeout_ms: int) -> tuple[str, str]:
+    """Подталкивание одним `herdr agent prompt`; `(состояние, текст)`.
+
+    Состояния: `sent` — принято агентом; `deferred` — ребёнок ждёт
+    пользователя (активный guard или `blocked`) либо сокет недоступен —
+    байт не отправлено, ошибкой не является и не эскалируется;
+    `problem` — настоящая неудача. Nudge никогда не ставится в outbox.
+    """
+    guard = None
+    if socket_configured():
+        try:
+            guard = herdr_prompt.guard_status(pane, timeout_s=DELIVER_SOCKET_TIMEOUT_S)
+        except herdr_prompt.HerdrTransportError as error:
+            return "deferred", f"сокет Herdr недоступен: {error}"
+        except herdr_prompt.HerdrRpcError:
+            guard = None
     info = agent_state(pane) or {}
-    if info.get("agent_status") not in ("working", "blocked"):
-        return f"после Enter ожидался working/blocked, получен agent_status={info.get('agent_status')!r}"
-    return None
+    status = info.get("agent_status")
+    if herdr_prompt.guard_active(guard) or status == "blocked":
+        return "deferred", "ребёнок ждёт пользователя (активный guard или blocked)"
+    if not status or status == "unknown":
+        return "deferred", "состояние ребёнка неизвестно"
+    try:
+        sent = herdr(
+            [
+                "agent", "prompt", pane, NUDGE_TEXT,
+                "--wait", "--until", "working", "--until", "blocked",
+                "--timeout", str(timeout_ms),
+            ],
+            timeout=max(40, timeout_ms // 1000 + 15),
+        )
+    except Exception as error:  # noqa: BLE001 — настоящая неудача вызова
+        return "problem", str(error)
+    if sent.returncode == 0:
+        return "sent", ""
+    code, message = herdr_prompt.cli_error_code(sent.stderr, sent.stdout)
+    if code in LEGACY_DEFER_CODES:
+        return "deferred", f"{code}: {message}"
+    return "problem", f"agent prompt код {sent.returncode}: {message}"
 
 
 def supervise_escalate(name: str, record: dict, status: str, reason: str, stalls: int, info: dict | None) -> int:
@@ -537,6 +814,12 @@ def supervise_loop(name: str, args) -> int:
         pane = str(record.get("pane") or "")
         if not pane:
             return 1
+        # Неблокирующий проход владельца повтора: доставка событий и
+        # сохранённых `pending_prompt` этого родителя под LOCK_NB.
+        try:
+            reconcile_and_drive_deliveries(parent_filter=str(record.get("parent") or "") or None)
+        except Exception as error:
+            supervise_log(name, f"reconcile: {error}")
         until = list(SETTLED_STATES) if current is None else [state for state in AGENT_STATES if state != current]
         wait_args = ["agent", "wait", pane]
         for state in until:
@@ -569,11 +852,16 @@ def supervise_loop(name: str, args) -> int:
                     name, record, "failed", f"остановлен без finish после {stalls} подталкиваний", stalls, info
                 )
             try:
-                problem = nudge_child(pane, args.nudge_timeout_ms)
+                outcome, detail = nudge_child(pane, args.nudge_timeout_ms)
             except Exception as error:
-                problem = str(error)
-            if problem:
-                return supervise_escalate(name, record, "failed", f"подталкивание не удалось: {problem}", stalls, info)
+                outcome, detail = "problem", str(error)
+            if outcome == "deferred":
+                # Ребёнок ждёт пользователя: не неудача, не эскалация, статус
+                # ребёнка не меняется, подталкивание не расходуется.
+                supervise_log(name, f"подталкивание отложено: {detail}")
+                continue
+            if outcome == "problem":
+                return supervise_escalate(name, record, "failed", f"подталкивание не удалось: {detail}", stalls, info)
             stalls += 1
             current = None
             supervise_log(name, f"подталкивание {stalls} принято агентом")
@@ -609,153 +897,427 @@ def cmd_supervise(args) -> int:
         return supervise_loop(name, args)
 
 
-def cmd_deliver(args) -> int:
-    name = args.name
-    lock_path = events_dir() / ".deliver.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        event_path = events_dir() / f"{name}.json"
+def reload_or(path: Path, event: dict) -> dict:
+    """Свежая копия события (чтобы не затереть параллельную запись `--ack`)."""
+    current = read_json(path)
+    return current if current is not None else dict(event or {})
 
-        def reload_event():
-            """Перечитать файл события под тем же lock.
 
-            Нужно, чтобы не затереть поля, записанные параллельно
-            (в частности acknowledged_at), старой копией события.
-            """
-            current = read_json(event_path)
-            return current if current is not None else dict(event or {})
+def save_delivery_error(path: Path, event: dict, message: str) -> int:
+    """Записать диагностический текст последней ошибки доставки."""
+    current = reload_or(path, event)
+    if is_final(current):
+        return 0
+    current["delivery_error"] = message
+    atomic_json(path, current)
+    return 1
 
-        def is_final(ev) -> bool:
-            return bool(ev.get("acknowledged_at") or ev.get("delivered_at"))
 
-        def save_failure(message: str):
-            """Записать ошибку доставки, не затирая подтверждение/доставку."""
-            current = reload_event()
-            if is_final(current):
-                return None
-            current["delivery_error"] = message
-            atomic_json(event_path, current)
-            return current
+def defer_event(path: Path, event: dict, reason: str, error_text: str | None = None, *, pending: bool = False) -> int:
+    """Отложить доставку: событие остаётся `pending` (или в текущем статусе outbox).
 
-        event = read_json(event_path)
-        if event is None or is_final(event):
-            return 0
-        parent = event.get("parent")
-        if not parent:
-            return 1
-        pane = parent_agent_pane(parent)
-        if not pane:
-            save_failure("agent родительского workspace не найден")
-            return 1
+    `pending=True` — вернуть именно `pending` (ошибка enqueue: запись в
+    outbox не подтверждена, повтор будет только структурным).
+    """
+    current = reload_or(path, event)
+    if is_final(current) or current.get("delivery_state") in ("persisted", "submitted_unconfirmed", "needs_manual"):
+        return 0
+    if pending or current.get("delivery_state") not in ("queued", "inflight", "in_memory"):
+        current["delivery_state"] = "pending"
+        current["delivered_at"] = None
+    current["deferred_reason"] = reason
+    if error_text:
+        current["delivery_error"] = error_text
+    else:
+        current.pop("delivery_error", None)
+    atomic_json(path, current)
+    return 1
+
+
+def mark_needs_manual(path: Path, event: dict, message: str) -> int:
+    """Неоднозначный исход: автоматических повторов больше не будет."""
+    current = reload_or(path, event)
+    if is_final(current) or current.get("delivery_state") in ("persisted", "submitted_unconfirmed"):
+        return 0
+    current["delivery_state"] = "needs_manual"
+    current["delivery_error"] = f"{message}; полный текст: {path}"
+    current.pop("deferred_reason", None)
+    if not current.get("operator_notified_at"):
         try:
-            def diagnostics(extra: dict | None = None) -> str:
-                """Собрать причину недоступности из agent get / agent explain."""
-                parts = []
-                if extra:
-                    for key in ("agent_status", "state", "screen_detection_skip_reason", "skipped_update_reason", "visible_blocker", "warning"):
-                        if extra.get(key) is not None:
-                            parts.append(f"{key}={extra[key]}")
-                try:
-                    exp = herdr(["agent", "explain", pane, "--json"], timeout=15)
-                    if exp.returncode == 0:
-                        info = json.loads(exp.stdout)
-                        for key in ("state", "screen_detection_skip_reason", "skipped_update_reason", "visible_blocker", "fallback_reason", "warning"):
-                            if info.get(key) is not None and f"{key}={info[key]}" not in parts:
-                                parts.append(f"{key}={info[key]}")
-                except Exception:
-                    pass
-                return ("; " + ", ".join(parts)) if parts else ""
-
-            waited = herdr(
-                ["agent", "wait", pane, "--until", "idle", "--until", "done", "--timeout", str(args.timeout_ms)],
-                timeout=max(30, args.timeout_ms // 1000 + 15),
-            )
-            if waited.returncode != 0:
-                detail = (waited.stderr or waited.stdout).strip()
-                save_failure(
-                    f"родитель не перешёл в idle/done за {args.timeout_ms} мс "
-                    f"(herdr agent wait код {waited.returncode}): {detail}{diagnostics()}"
-                )
-                return 1
-            state = herdr_json(["agent", "get", pane])
-            agent_info = (state.get("result", {}).get("agent") or state.get("result", {}) or {})
-            status = agent_info.get("agent_status")
-            if status not in ("idle", "done"):
-                reason = {"blocked": "родитель на диалоге (blocked)", "working": "родитель занят (working)"}.get(
-                    status, f"родитель недоступен (agent_status={status!r})"
-                )
-                save_failure(f"{reason}; отправка не выполнялась{diagnostics(agent_info)}")
-                return 1
-            event = reload_event()
-            if is_final(event):
-                return 0
-            rec = read_json(agents_dir() / f"{name}.json") or {}
-            symbol = rec.get("symbol") or ""
-            text = (
-                f"Событие duty: агент {name} завершился ({event.get('status')}). "
-                f"{symbol} Отчёт: {event.get('report')}. {event.get('summary', '')}\n"
-                f"Прочитай событие: python3 -I {SCRIPT} events --ack {name}"
-            )
-            prompt_timeout_ms = min(args.timeout_ms, 30000)
-            sent = herdr(["pane", "send-text", pane, text], timeout=30)
-            if sent.returncode != 0:
-                detail = (sent.stderr or sent.stdout).strip()
-                save_failure(
-                    f"pane send-text не выполнен (herdr pane send-text код {sent.returncode}): "
-                    f"{detail}{diagnostics(agent_info)}"
-                )
-                return 1
-            submitted = herdr(["pane", "send-keys", pane, "enter"], timeout=30)
-            if submitted.returncode != 0:
-                detail = (submitted.stderr or submitted.stdout).strip()
-                save_failure(
-                    f"Enter не отправлен (herdr pane send-keys enter код {submitted.returncode}): "
-                    f"{detail}; текст остался в редакторе, повтор не выполняется{diagnostics(agent_info)}"
-                )
-                return 1
-            waited = herdr(
+            herdr(
                 [
-                    "agent", "wait", pane, "--until", "working", "--until", "blocked",
-                    "--timeout", str(prompt_timeout_ms),
+                    "notification", "show",
+                    f"duty: событие {current.get('name')} требует ручной проверки",
+                    "--body", f"{message}; полный текст: {path}",
                 ],
-                timeout=max(40, prompt_timeout_ms // 1000 + 15),
+                timeout=5,
             )
-            if waited.returncode != 0:
-                detail = (waited.stderr or waited.stdout).strip()
-                save_failure(
-                    f"после Enter нет подтверждения working/blocked за {prompt_timeout_ms} мс "
-                    f"(herdr agent wait код {waited.returncode}): {detail}; "
-                    f"повтор не выполняется, текст мог быть принят{diagnostics(agent_info)}"
-                )
-                return 1
-            try:
-                state = herdr_json(["agent", "get", pane])
-                agent_info = (state.get("result", {}).get("agent") or state.get("result", {}) or {})
-            except Exception as error:
-                save_failure(
-                    f"после Enter не удалось проверить состояние (herdr agent get): {error}; "
-                    f"повтор не выполняется, текст мог быть принят{diagnostics(agent_info)}"
-                )
-                return 1
-            status = agent_info.get("agent_status")
-            if status not in ("working", "blocked"):
-                save_failure(
-                    f"после Enter ожидался working/blocked, получен agent_status={status!r}; "
-                    f"повтор не выполняется, текст мог быть принят{diagnostics(agent_info)}"
-                )
-                return 1
-            event = reload_event()
-            if is_final(event):
-                return 0
-            event["delivered_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            event["delivered_to"] = pane
-            event.pop("delivery_error", None)
-            atomic_json(event_path, event)
+        except Exception:
+            pass
+        current["operator_notified_at"] = now_utc()
+    atomic_json(path, current)
+    return 1
+
+
+def apply_structured_status(path: Path, event: dict, status: str, pane: str | None = None) -> int:
+    """Зеркалировать статус записи outbox в файл события.
+
+    `delivered_at` ставится только при подтверждённом `persisted`.
+    """
+    current = reload_or(path, event)
+    if is_final(current):
+        return 0
+    if status == "persisted":
+        current["delivery_state"] = "persisted"
+        if not current.get("persisted_at"):
+            current["persisted_at"] = now_utc()
+        if not current.get("delivered_at"):
+            current["delivered_at"] = now_utc()
+        if pane:
+            current["delivered_to"] = pane
+        current["delivery_quality"] = "persisted_session_entry"
+        current.pop("delivery_error", None)
+        current.pop("deferred_reason", None)
+        atomic_json(path, current)
+        return 0
+    if status in ("queued", "inflight", "in_memory"):
+        current["delivery_state"] = status
+        if not current.get("queued_at"):
+            current["queued_at"] = now_utc()
+        if status == "inflight" and not current.get("inflight_at"):
+            current["inflight_at"] = now_utc()
+        current.pop("delivery_error", None)
+        current.pop("deferred_reason", None)
+        atomic_json(path, current)
+        return 0
+    current["delivery_error"] = f"неизвестный queue_status: {status!r}"
+    atomic_json(path, current)
+    return 1
+
+
+STRUCTURED_GONE_MESSAGE = (
+    "structured outbox стал недоступен после начала структурной доставки; "
+    "проверьте сессию/историю вручную"
+)
+
+
+def handle_enqueue_error(path: Path, event: dict, error) -> int:
+    """Разбор отказа `agent.prompt(queue: true)` — без отката на legacy."""
+    code = error.code
+    detail = f"{code}: {error.message}" if error.message else code
+    if code == "invalid_request" or error.kind == "unsupported":
+        return mark_needs_manual(path, event, f"{STRUCTURED_GONE_MESSAGE} (код {code})")
+    if code == "prompt_outbox_full":
+        return defer_event(path, event, "prompt_outbox_full", detail, pending=True)
+    if code == "input_guard_active":
+        # Гарантированный отказ до постановки в outbox: повтор после снятия guard.
+        return defer_event(path, event, "guard_or_blocked", detail, pending=True)
+    if code in ("delivery_conflict", "input_guard_cancelled_inflight", "agent_prompt_lost", "agent_prompt_failed"):
+        return mark_needs_manual(path, event, detail)
+    if error.kind == "retry":
+        return defer_event(path, event, code, detail, pending=True)
+    # Незнакомый код: повтор структурного enqueue идемпотентен по delivery_id.
+    return defer_event(path, event, f"enqueue_error:{code}", detail, pending=True)
+
+
+def deliver_structured(path: Path, event: dict, pane: str, probe: dict) -> int:
+    """Structured-ветка: только outbox, никогда не PTY."""
+    state = event.get("delivery_state")
+    entry = probe.get("entry") if isinstance(probe.get("entry"), dict) else None
+    if event.get("structured_attempted") and state in ("queued", "inflight", "in_memory"):
+        # Запись уже принята сервером: повторный enqueue не нужен, только
+        # синхронизация текущего статуса.
+        if entry and entry.get("status"):
+            return apply_structured_status(path, event, str(entry["status"]), pane)
+        return 0
+    current = reload_or(path, event)
+    if is_final(current) or current.get("delivery_state") in ("persisted", "submitted_unconfirmed", "needs_manual"):
+        return 0
+    # Строгий порядок: sticky-флаг и delivery_id на диске ДО первого RPC.
+    current["structured_attempted"] = True
+    current["delivery_id"] = event.get("delivery_id") or current.get("delivery_id")
+    current["delivery_body"] = event.get("delivery_body") or current.get("delivery_body")
+    current["delivery_state"] = "pending"
+    current["delivered_at"] = None
+    atomic_json(path, current)
+    metadata = {"event_name": str(current.get("name") or ""), "source": "duty"}
+    if current.get("task_id"):
+        metadata["task_id"] = str(current.get("task_id"))
+    try:
+        result = herdr_prompt.prompt_enqueue(
+            pane,
+            str(current.get("delivery_body") or ""),
+            str(current.get("delivery_id") or ""),
+            metadata,
+            timeout_s=DELIVER_SOCKET_TIMEOUT_S,
+        )
+    except herdr_prompt.HerdrRpcError as error:
+        return handle_enqueue_error(path, current, error)
+    except herdr_prompt.HerdrTransportError as error:
+        return defer_event(path, current, "enqueue_timeout_or_disconnect", str(error), pending=True)
+    status = result.get("queue_status")
+    if not status:
+        return defer_event(
+            path, current, "enqueue_timeout_or_disconnect", "ответ enqueue без queue_status", pending=True
+        )
+    return apply_structured_status(path, current, str(status), pane)
+
+
+def deliver_legacy(path: Path, event: dict, pane: str) -> int:
+    """Legacy-ветка: один `herdr agent prompt` после проверки guard/blocked."""
+    guard = None
+    if socket_configured():
+        try:
+            guard = herdr_prompt.guard_status(pane, timeout_s=DELIVER_SOCKET_TIMEOUT_S)
+        except herdr_prompt.HerdrTransportError as error:
+            return defer_event(path, event, "herdr_socket_unreachable", str(error))
+        except herdr_prompt.HerdrRpcError as error:
+            return defer_event(path, event, "guard_status_unavailable", f"{error.code}: {error.message}")
+    info = agent_state(pane) or {}
+    status = info.get("agent_status")
+    if herdr_prompt.guard_active(guard) or status == "blocked":
+        return defer_event(path, event, "guard_or_blocked")
+    if not status or status == "unknown":
+        return defer_event(path, event, "parent_unknown")
+    text = legacy_body(event, path)
+    try:
+        sent = herdr(
+            [
+                "agent", "prompt", pane, text,
+                "--wait", "--until", "working", "--until", "done", "--until", "blocked",
+                "--timeout", str(LEGACY_PROMPT_TIMEOUT_S),
+            ],
+            timeout=LEGACY_PROMPT_TIMEOUT_S + 30,
+        )
+    except subprocess.TimeoutExpired:
+        return mark_needs_manual(path, event, "таймаут herdr agent prompt: исход не определён, повтор не выполняется")
+    except Exception as error:  # noqa: BLE001 — исход не определён
+        return mark_needs_manual(path, event, f"herdr agent prompt: {error}; исход не определён, повтор не выполняется")
+    if sent.returncode == 0:
+        current = reload_or(path, event)
+        if is_final(current):
             return 0
-        except Exception as error:
-            save_failure(str(error))
-            return 1
+        current["delivery_state"] = "submitted_unconfirmed"
+        current["submitted_at"] = now_utc()
+        current["delivered_at"] = now_utc()
+        current["delivered_to"] = pane
+        current["delivery_quality"] = "pty_echo_unconfirmed"
+        current.pop("delivery_error", None)
+        current.pop("deferred_reason", None)
+        atomic_json(path, current)
+        return 0
+    code, message = herdr_prompt.cli_error_code(sent.stderr, sent.stdout)
+    if code in LEGACY_DEFER_CODES:
+        return defer_event(path, event, "guard_or_blocked")
+    if code and herdr_prompt.classify(code) == "retry":
+        return defer_event(path, event, code)
+    detail = f"{code}: {message}" if code else (message or f"код {sent.returncode}")
+    return mark_needs_manual(
+        path, event, f"исход legacy-отправки не определён ({detail}); повтор не выполняется"
+    )
+
+
+def socket_configured() -> bool:
+    """Задан ли путь сокета Herdr (без него доступен только CLI-legacy)."""
+    return bool(herdr_prompt.socket_path())
+
+
+def deliver_locked(name: str, *, timeout_ms: int = 600000) -> int:
+    """Доставка одного события; вызывается под per-parent локом."""
+    path = event_path_for(name)
+    event = read_json(path)
+    if event is None:
+        return 0
+    if is_final(event) or event.get("delivery_state") in ("persisted", "submitted_unconfirmed", "needs_manual"):
+        return 0
+    parent = event.get("parent")
+    if not parent:
+        return 1
+    # Под локом первым делом — атомарное сохранение delivery_id до любого RPC.
+    event = ensure_delivery_identity(event, path)
+    pane = parent_agent_pane(parent)
+    if not pane:
+        return save_delivery_error(path, event, "agent родительского workspace не найден")
+    attempted = bool(event.get("structured_attempted"))
+    if not socket_configured():
+        # Сокет не настроен: structured-отправка невозможна в принципе
+        # (без успешного probe `queue: true` не отправляется никогда).
+        if attempted:
+            return mark_needs_manual(path, event, STRUCTURED_GONE_MESSAGE)
+        return deliver_legacy(path, event, pane)
+    try:
+        probe = herdr_prompt.prompt_status(
+            pane, str(event.get("delivery_id") or ""), timeout_s=DELIVER_SOCKET_TIMEOUT_S
+        )
+    except herdr_prompt.HerdrRpcError as error:
+        if error.kind == "unsupported":
+            if attempted:
+                return mark_needs_manual(path, event, f"{STRUCTURED_GONE_MESSAGE} (код {error.code})")
+            return deliver_legacy(path, event, pane)
+        return defer_event(path, event, "prompt_status_unavailable", f"{error.code}: {error.message}")
+    except herdr_prompt.HerdrTransportError as error:
+        # Ни структурного, ни слепого legacy PTY RPC при недоступном сокете.
+        return defer_event(path, event, "herdr_socket_unreachable", str(error))
+    supported = bool(probe.get("supported"))
+    consumer = bool(probe.get("structured_consumer"))
+    if attempted or (supported and consumer):
+        return deliver_structured(path, event, pane, probe)
+    return deliver_legacy(path, event, pane)
+
+
+def sync_event_status(event: dict, path: Path) -> dict:
+    """Короткая синхронизация локальных полей из `agent.prompt_status`.
+
+    Только чтение сокета (срок 1 с) и запись локального файла: никаких
+    отправок и никакой блокировки при недоступном сокете.
+    """
+    if not event.get("structured_attempted") or not event.get("delivery_id"):
+        return event
+    if event.get("delivery_state") not in AUTO_STATES:
+        return event
+    if not socket_configured():
+        return event
+    try:
+        result = herdr_prompt.prompt_status(
+            None, str(event.get("delivery_id")), timeout_s=SYNC_SOCKET_TIMEOUT_S
+        )
+    except (herdr_prompt.HerdrRpcError, herdr_prompt.HerdrTransportError):
+        return event
+    entry = result.get("entry")
+    if not isinstance(entry, dict) or not entry.get("status"):
+        return event
+    apply_structured_status(path, event, str(entry["status"]), event.get("delivered_to"))
+    return read_json(path) or event
+
+
+def drive_pending_prompts(parent) -> int:
+    """Доставить сохранённые `pending_prompt` записей агентов этого родителя."""
+    driven = 0
+    if not agents_dir().is_dir():
+        return 0
+    for path in sorted(agents_dir().glob("*.json")):
+        record = read_json(path)
+        if not record or str(record.get("parent") or "") != str(parent):
+            continue
+        prompt = record.get("pending_prompt")
+        if not prompt or record.get("pending_prompt_state") == "needs_manual":
+            continue
+        pane = str(record.get("pane") or "")
+        if not pane:
+            continue
+        guard = None
+        if socket_configured():
+            try:
+                guard = herdr_prompt.guard_status(pane, timeout_s=DELIVER_SOCKET_TIMEOUT_S)
+            except herdr_prompt.HerdrTransportError:
+                continue
+            except herdr_prompt.HerdrRpcError:
+                guard = None
+        info = agent_state(pane) or {}
+        status = info.get("agent_status")
+        if herdr_prompt.guard_active(guard) or status == "blocked":
+            continue
+        if status != "idle":
+            continue
+        try:
+            sent = herdr(["agent", "prompt", pane, str(prompt)], timeout=LEGACY_PROMPT_TIMEOUT_S + 30)
+        except Exception as error:  # noqa: BLE001 — исход не определён
+            record["pending_prompt_state"] = "needs_manual"
+            record["pending_prompt_error"] = str(error)
+            atomic_json(path, record)
+            continue
+        if sent.returncode == 0:
+            record.pop("pending_prompt", None)
+            record.pop("pending_prompt_state", None)
+            record.pop("pending_prompt_reason", None)
+            record["status"] = "working"
+            atomic_json(path, record)
+            driven += 1
+            continue
+        code, message = herdr_prompt.cli_error_code(sent.stderr, sent.stdout)
+        if code in LEGACY_DEFER_CODES or (code and herdr_prompt.classify(code) == "retry"):
+            continue
+        record["pending_prompt_state"] = "needs_manual"
+        record["pending_prompt_error"] = f"{code or sent.returncode}: {message}"
+        atomic_json(path, record)
+    return driven
+
+
+def reconcile_parent_locked(parent, *, timeout_ms: int = 600000) -> int:
+    """Обход событий одного родителя под уже взятым per-parent локом."""
+    driven = 0
+    if not events_dir().is_dir():
+        return drive_pending_prompts(parent)
+    pending: list[tuple[str, str, Path]] = []
+    for path in sorted(events_dir().glob("*.json")):
+        event = read_json(path)
+        if not event or str(event.get("parent") or "") != str(parent):
+            continue
+        if not is_drivable(event):
+            continue
+        pending.append((str(event.get("finished_at") or ""), path.name, path))
+    for _, _, path in sorted(pending):
+        event = read_json(path)
+        if not event or not is_drivable(event):
+            continue
+        deliver_locked(path.stem, timeout_ms=timeout_ms)
+        driven += 1
+    drive_pending_prompts(parent)
+    return driven
+
+
+def reconcile_and_drive_deliveries(parent_filter=None, *, timeout_ms: int = 600000) -> int:
+    """Владелец повтора: неблокирующий проход по событиям и `pending_prompt`."""
+    parents: set[str] = set()
+    if events_dir().is_dir():
+        for path in sorted(events_dir().glob("*.json")):
+            event = read_json(path)
+            if not event or not is_drivable(event):
+                continue
+            parent = event.get("parent")
+            if parent:
+                parents.add(str(parent))
+    if agents_dir().is_dir():
+        for path in sorted(agents_dir().glob("*.json")):
+            record = read_json(path)
+            if not record or not record.get("pending_prompt"):
+                continue
+            if record.get("pending_prompt_state") == "needs_manual":
+                continue
+            parent = record.get("parent")
+            if parent:
+                parents.add(str(parent))
+    driven = 0
+    for parent in sorted(parents):
+        if parent_filter and str(parent) != str(parent_filter):
+            continue
+        with parent_lock(parent, blocking=False) as acquired:
+            if not acquired:
+                continue  # этого родителя уже обслуживает другой процесс
+            driven += reconcile_parent_locked(parent, timeout_ms=timeout_ms)
+    return driven
+
+
+def cmd_deliver(args) -> int:
+    if args.pending:
+        reconcile_and_drive_deliveries(args.parent, timeout_ms=args.timeout_ms)
+        return 0
+    name = args.name
+    if not name:
+        raise SystemExit("agent-run: deliver требует имя события или --pending")
+    event = read_json(event_path_for(name))
+    if event is None:
+        return 0
+    parent = event.get("parent")
+    if not parent:
+        return 1
+    with parent_lock(parent, blocking=True) as acquired:
+        if not acquired:
+            return 0
+        code = deliver_locked(name, timeout_ms=args.timeout_ms)
+        if args.sweep:
+            reconcile_parent_locked(parent, timeout_ms=args.timeout_ms)
+    return code
 
 
 def cmd_events(args) -> int:
@@ -764,7 +1326,7 @@ def cmd_events(args) -> int:
         event = read_json(path)
         if event is None:
             raise SystemExit(f"agent-run: событие {args.ack!r} не найдено")
-        event["acknowledged_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        event["acknowledged_at"] = now_utc()
         atomic_json(path, event)
         print(f"ack={args.ack}")
         return 0
@@ -778,7 +1340,9 @@ def cmd_events(args) -> int:
             continue
         if not args.all and event.get("acknowledged_at"):
             continue
-        events.append(event)
+        # Короткая синхронизация статуса outbox: только чтение сокета (1 с),
+        # без блокировки при недоступном сокете и без отправок.
+        events.append(sync_event_status(event, path))
     if args.json:
         print(json.dumps(events, ensure_ascii=False, indent=2))
         return 0
@@ -787,7 +1351,12 @@ def cmd_events(args) -> int:
         return 0
     for event in events:
         mark = "✓" if event.get("acknowledged_at") else ("→" if event.get("delivered_at") else "…")
-        print(f"{mark} {event.get('name')}\t{event.get('status')}\t{event.get('report')}\t{event.get('summary', '')}")
+        # Прежние колонки сохранены; состояние доставки — дополнительное
+        # поле в конце строки.
+        print(
+            f"{mark} {event.get('name')}\t{event.get('status')}\t{event.get('report')}\t"
+            f"{event.get('summary', '')}\t{event.get('delivery_state') or '—'}"
+        )
     return 0
 
 
@@ -798,6 +1367,16 @@ def cmd_list(args) -> int:
             rec = read_json(path)
             if rec:
                 records.append(rec)
+    # Короткая синхронизация статусов событий этих агентов (только чтение
+    # сокета, срок 1 с, без отправок).
+    for rec in records:
+        name = rec.get("name")
+        if not name:
+            continue
+        path = event_path_for(str(name))
+        event = read_json(path)
+        if event:
+            sync_event_status(event, path)
     if args.json:
         print(json.dumps(records, ensure_ascii=False, indent=2))
         return 0
@@ -805,7 +1384,10 @@ def cmd_list(args) -> int:
         print("агентов нет")
         return 0
     for rec in records:
-        print(f"{rec.get('name')}\t{rec.get('status')}\t{rec.get('workspace')}\t{rec.get('model')}\t{rec.get('report')}")
+        print(
+            f"{rec.get('name')}\t{rec.get('status')}\t{rec.get('workspace')}\t{rec.get('model')}\t"
+            f"{rec.get('report')}\t{'pending_prompt' if rec.get('pending_prompt') else ''}"
+        )
     return 0
 
 
@@ -854,7 +1436,10 @@ def main() -> int:
     p.set_defaults(func=cmd_finish)
 
     p = sub.add_parser("deliver")
-    p.add_argument("name")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--pending", action="store_true")
+    p.add_argument("--parent")
+    p.add_argument("--sweep", action="store_true")
     p.add_argument("--timeout-ms", type=int, default=600000)
     p.set_defaults(func=cmd_deliver)
 

@@ -84,6 +84,8 @@ scripts/wait-remote.sh       ожидание удалённого процес�
 scripts/wait-remote-node.sh  часть wait-remote.sh на узле: наблюдатель журнала по inotify, спул
 scripts/state-waits.py       просроченные ожидания из раздела «Ожидания» state.md
 scripts/push-agent.sh        сообщение агенту задачи в панель herdr
+scripts/agent-run.py         запуск дочерних агентов duty в workspace herdr, события и их доставка родителю
+scripts/herdr_prompt.py      клиент сокета Herdr для agent-run.py и push-agent.sh: probe, outbox, разбор отказов
 hooks/task-guard.py          сторожа сессии агента задачи
 hooks/forbid.py              запреты команд Bash агента задачи (туннель, kill по образцу, git, herdr, секреты, удаление в results при живом)
 scripts/jwait.sh, jwait.py   ожидание появления и конца сборки Jenkins: report.md, done
@@ -154,8 +156,10 @@ check`) и печатает строку предупреждения при н�
 (`git.forbid_add_all`), изменение стека `git stash` (`git.forbid_stash`:
 без подкоманды и `push`, `save`, `pop`, `apply`, `drop`, `clear`, `branch`,
 `store`; `list` и `show` разрешены), принудительный
-push и push в ветви `git.protected`, `herdr tab create`/`pane run`/`pane send`
-в обход `tab-run.sh` (`forbid.herdr_direct`), вывод содержимого файлов из
+push и push в ветви `git.protected`, `herdr tab create`/`pane run`/`pane send*`/
+`agent send-keys` в обход `tab-run.sh` (`forbid.herdr_direct`), подкоманды
+`pane input-guard` и флаг `--force` в командах ввода herdr (раздел «События
+между агентами»), вывод содержимого файлов из
 `secrets.dirs` (что разрешено —
 `reference/worker-rules.md`), печать
 окружения и секретных переменных (имя секретное, если часть имени через `_` —
@@ -701,6 +705,81 @@ inotify-tools`) или оборвалось наблюдение, 124 — ист
 `signal --keep` его перезаписывает с предупреждением; `--keep` неделим
 (`os.link`). Проверка:
 `python3 -I scripts/tests/test_signals.py`.
+
+## События между агентами
+
+`scripts/agent-run.py` запускает дочерних агентов duty в дочерних workspace
+herdr и доставляет родителю события об их завершении. Состояние —
+`<корень>/.labs/.state/{agents,events}/` (корень состояния можно задать
+переменной `AGENT_RUN_ROOT`), отчёт по умолчанию —
+`<корень>/.labs/reports/<имя>/report.md`. Клиент сокета Herdr —
+`scripts/herdr_prompt.py`.
+
+| Команда | Что делает |
+|---|---|
+| `start <имя> --model <модель> --task <файл> [--report <файл>] [--role <роль>] [--parent <workspace>]` | запускает агента и сразу возвращает управление; надзор за остановкой без `finish` — `supervise <имя>` |
+| `finish <имя> [--status succeeded\|failed\|blocked] [--summary <текст>] [--report <файл>] [--close]` | пишет событие в `events/`, уведомляет пользователя и доставляет событие родителю; `--close` закрывает workspace |
+| `deliver <имя>` | доставка одного события родителю |
+| `deliver --pending [--parent <workspace>]` | повтор всех недоставленных событий: вручную и из внешнего периодического запуска |
+| `events [--parent <workspace>] [--all] [--json] [--ack <имя>]` | перечень событий с полями доставки; `--ack` — подтверждение события моделью |
+| `list [--json]`, `close <имя>` | перечень агентов; закрытие workspace агента |
+
+**Доставка.** Событие от дочернего агента к родителю доставляет только
+`agent-run.py` (`deliver`, `deliver --pending`, `events`) — руками в панель
+родителя не писать. Structured-доставка (Herdr поддерживает outbox и
+integration v11 consumer жив) кладёт запись с `delivery_id` в durable outbox
+Herdr: её доставляет сам Herdr в idle, без PTY и не касаясь редактора.
+Legacy (старый Herdr или consumer не жив) — одним `herdr agent prompt`
+после снятия guard и `blocked`. Ручная отправка текста в панель — тоже
+только `herdr agent prompt`, никогда не парой `pane send-text` +
+`send-keys enter`.
+
+**Ожидание, а не сбой.** `input_guard_active` и `agent_blocked` означают,
+что панель ждёт ответа пользователя в диалоге или что открыто защищённое
+окно, а не что агент сломался: не слать `Ctrl+C`, не закрывать workspace,
+не эскалировать в `failed` — событие остаётся `pending` и его повторит
+владелец повтора. При `agent_prompt_lost` или неопределённом исходе
+raw-отправки текст не повторяется вслепую (он мог остаться черновиком
+в редакторе, повтор дал бы дубль): событие переходит в `needs_manual`,
+полный текст остаётся в файле события, оператору уходит уведомление.
+
+**Кто вправе.** `--force` и `herdr pane input-guard release/clear` — только
+оператор-человек; скриптам и исполнителям они запрещены (`hooks/forbid.py`).
+Исполнителю задачи запрещены `herdr agent send-keys`, любые
+`herdr pane input-guard …` и флаг `--force` в `pane send-*`, `pane run`,
+`agent prompt`, `agent send-keys`; чтение (`agent get`, `agent list`,
+`agent wait`, `pane list`) остаётся разрешённым.
+
+**Поля доставки.** `delivery_state` события в `events`:
+
+| Значение | Что означает |
+|---|---|
+| `pending` | ещё не принято или ждёт снятия guard |
+| `queued` | принято в durable outbox Herdr |
+| `inflight` | выдано pump'у Herdr |
+| `in_memory` | доставлено в сессию, ещё не на диске |
+| `persisted` | строка подтверждена в JSONL файле сессии на диске |
+| `submitted_unconfirmed` | отправлено legacy `agent prompt` через PTY с эхо, без гарантии персиста; автоматически не пересылается |
+| `needs_manual` | нужен человек |
+
+`acknowledged_at` — подтверждение модели через `events --ack <имя>`; у
+structured-события `delivered_at` ставится только при `persisted`.
+
+**Оператор.** Состояние и снятие защиты панели —
+`herdr pane input-guard status/release/clear`; повтор недоставленного —
+`agent-run.py deliver --pending [--parent <workspace>]`, в том числе из
+внешнего периодического запуска, когда супервизор duty не живёт постоянно.
+
+**Частичное обновление.** Guard и outbox — свойства Herdr и integration;
+`duty` подстраивается под то, что отвечает probe:
+
+| Пакет диалога | Herdr | Integration | Duty | Что происходит |
+|---|---|---|---|---|
+| новый | новый | v11 | новый | полный режим: guard, durable outbox, доставка в idle с подтверждением `persisted` |
+| новый | новый | v10 | новый | guard работает; `structured_consumer` не жив — `duty` идёт legacy-веткой `agent prompt` после снятия guard, в outbox ничего не кладёт |
+| новый | новый | любая | старый | guard отвечает `input_guard_active` на raw `send-text`/`send-keys`: внешний ввод в диалог не попадает, автоповтора у старого `duty` нет |
+| старый | новый | v11 | новый | guard не включён; `duty` при `blocked` ждёт и не шлёт raw в диалог |
+| новый | старый | любая | новый | `input_guard.status` и `agent.prompt_status` отвечают `invalid_request`: `duty` не шлёт `queue: true` и идёт legacy; сильной изоляции нет |
 
 ## Раскладка
 

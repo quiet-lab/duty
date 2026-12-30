@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Клиент сокета Herdr для структурной доставки событий duty.
+" 2>/dev/null; exec python3 -I "$0" "$@" # файл, переданный оболочке (bash файл.py), запускается python3
 
 Только стандартная библиотека. Одно соединение — один запрос — один ответ
 (§6.1.3 `final.md`): строка `{"id","method","params"}\\n`, чтение до первого
@@ -36,6 +37,8 @@ import sys
 import threading
 import time
 import uuid
+
+USAGE = "вызов: herdr_prompt.py call <метод> [<json>] [--timeout-s N] [--path P]"
 
 DEFAULT_TIMEOUT_S = 5.0
 PROBE_TIMEOUT_S = 1.0
@@ -553,8 +556,11 @@ def cli_error_code(stderr: str = "", stdout: str = "") -> tuple[str | None, str]
 def main(argv: list[str] | None = None) -> int:
     """`herdr_prompt.py call <метод> [<json-параметры>] [--timeout-s N] [--path P]`."""
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("-h", "--help"):
+        print(USAGE)
+        return 0
     if not argv or argv[0] != "call" or len(argv) < 2:
-        print("вызов: herdr_prompt.py call <метод> [<json>] [--timeout-s N] [--path P]", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 2
     method = argv[1]
     rest = argv[2:]

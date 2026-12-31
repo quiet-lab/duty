@@ -20,7 +20,13 @@
 - `kill` — завершение процессов по образцу;
 - `git` — `git add -A/-u`, подкоманды записи `git stash`, принудительный push,
   push в защищённые ветви (`git.protected`);
-- `herdr` — вкладки и ввод в панели в обход `scripts/tab-run.sh`;
+- `herdr` — вкладки и ввод в панели в обход `scripts/tab-run.sh`
+  (`tab create`, `pane run`, `pane send` и его варианты `send-text`,
+  `send-keys`, `send_input`, `agent send-keys`);
+- `herdr-input-guard` — подкоманды `pane input-guard` (защиту ввода держит
+  сам пакет через сокет);
+- `herdr-force` — флаг `--force` (`--force=true` тоже) в командах ввода
+  `pane send*`, `pane run`, `agent prompt`, `agent send-keys`;
 - `secret` — вывод содержимого каталогов секретов (`secrets.dirs`), печать
   окружения и секретов, пароль литералом в `curl -u` и `sshpass -p`;
 - `rm` — ручной `rm -r` (и `-rf`, `-fr`, `-R`, `--recursive`) в `paths.results`,
@@ -86,8 +92,22 @@ DENY = {
     ),
     "herdr": (
         "Запрещено создавать вкладки и писать в панели herdr напрямую "
-        "(tab create, pane run, pane send): agents/worker.md, п. 4 — "
+        "(tab create, pane run, pane send и его варианты send-text, send-keys, "
+        "send_input, agent send-keys): agents/worker.md, п. 4 — "
         "вкладка команды только через scripts/tab-run.sh. "
+        "Вместо этого: bash <плагин>/scripts/tab-run.sh <имя> -- <команда>."
+    ),
+    "herdr-input-guard": (
+        "Запрещены подкоманды herdr pane input-guard (acquire, adopt, release, "
+        "detach, status, clear): защиту ввода панелей ставит и снимает сам пакет "
+        "duty через сокет, воркер её не трогает. "
+        "Вместо этого: дождаться доставки сообщения обычным путём."
+    ),
+    "herdr-force": (
+        "Запрещён флаг --force в командах ввода herdr (pane send*, pane run, "
+        "agent prompt, agent send-keys): он пишет в панель в обход защиты "
+        "диалога и очереди ввода. agents/worker.md, п. 4 — ввод в панели "
+        "только через scripts/tab-run.sh и сокет пакета. "
         "Вместо этого: bash <плагин>/scripts/tab-run.sh <имя> -- <команда>."
     ),
     "rm-results": (
@@ -1496,10 +1516,27 @@ def check_git(args: list[Word], cfg: Settings) -> str | None:
     return None
 
 
+# Пары «подкоманда + слово», которые пишут в панель или создают вкладку.
+HERDR_INPUT_PAIRS = {("tab", "create"), ("pane", "run"), ("agent", "send-keys")}
+# Формы, в которых флаг `--force` запрещён (помимо `pane send*`).
+HERDR_FORCE_PAIRS = {("pane", "run"), ("agent", "prompt"), ("agent", "send-keys")}
+
+
+def herdr_pane_send(pair: tuple[str, str]) -> bool:
+    """`pane send` и его варианты: `send-text`, `send-keys`, `send_input`."""
+    return pair[0] == "pane" and pair[1].startswith("send")
+
+
 def check_herdr(texts: list[str]) -> str | None:
-    pairs = {("tab", "create"), ("pane", "run"), ("pane", "send")}
-    if any(pair in pairs for pair in itertools.pairwise(texts)):
+    """Запреты прямого ввода herdr: ввод в панели, guard и флаг `--force`."""
+    pairs = list(itertools.pairwise(texts))
+    writes = any(herdr_pane_send(pair) or pair in HERDR_FORCE_PAIRS for pair in pairs)
+    if writes and any(t == "--force" or t.startswith("--force=") for t in texts):
+        return "herdr-force"
+    if any(herdr_pane_send(pair) or pair in HERDR_INPUT_PAIRS for pair in pairs):
         return "herdr"
+    if ("pane", "input-guard") in pairs:
+        return "herdr-input-guard"
     return None
 
 

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Двойник herdr для тестов: журнал argv, вкладка как отдельная process group,
+# управляемые отказы и блокировки через файлы в $FAKE_DIR.
+printf '%s\t' "$@" >> "$FAKE_DIR/herdr.log"
+printf '\n' >> "$FAKE_DIR/herdr.log"
+case "$1 $2" in
+    "tab create")
+        cwd=$PWD
+        shift 2
+        while [ $# -gt 0 ]; do
+            case $1 in
+                --cwd) cwd=$2; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        printf '%s\n' "$cwd" > "$FAKE_DIR/tab.cwd"
+        echo '{"result":{"tab":{"tab_id":"w9:t2"},"root_pane":{"pane_id":"w9:p2"}}}' ;;
+    "workspace list")
+        echo '{"result":{"workspaces":[]}}' ;;
+    "pane run")
+        [ "$3" = w9:p2 ] || { echo "wrong pane: $3"; exit 1; }
+        cmd_path=${4#bash }
+        dirname "$cmd_path" > "$FAKE_DIR/run_dir"
+        # Фоновый запуск двойника наследует SIGINT/SIGQUIT ignored от bash;
+        # у настоящей вкладки обработчики по умолчанию, как у foreground-процесса.
+        setsid env --default-signal=INT --default-signal=QUIT \
+            bash -c 'cd "$1" && exec bash -c "$2"' _ "$(cat "$FAKE_DIR/tab.cwd")" "$4" > /dev/null 2>&1 < /dev/null &
+        echo $! > "$FAKE_DIR/pane.pid" ;;
+    "tab close")
+        if [ -f "$FAKE_DIR/run_dir" ]; then
+            run_dir=$(cat "$FAKE_DIR/run_dir")
+            if [ ! -f "$run_dir/done" ] || [ ! -f "$run_dir/out.log" ] \
+                || ! grep -q '^finished_ms: [0-9]' "$run_dir/meta.txt" \
+                || ! grep -q '^code: [0-9]' "$run_dir/meta.txt" \
+                || ! grep -Eq '^[0-9]+$' "$run_dir/done"; then
+                printf 'tab close before complete artifacts: %s\n' "$run_dir" >> "$FAKE_DIR/protocol-errors"
+            fi
+        fi ;;
+    "agent wait")
+        if [ -p "$FAKE_DIR/wait-ready" ]; then
+            echo $$ > "$FAKE_DIR/wait-ready"
+            read -r _ < "$FAKE_DIR/never"
+        fi ;;
+    "agent get")
+        if [ -e "$FAKE_DIR/get_missing" ]; then
+            echo '{"error":{"code":"agent_not_found"}}'
+            exit 1
+        fi ;;
+    "agent prompt")
+        if [ -p "$FAKE_DIR/prompt-ready" ]; then
+            echo $$ > "$FAKE_DIR/prompt-ready"
+            read -r _ < "$FAKE_DIR/prompt-gate"
+        fi
+        if [ -e "$FAKE_DIR/always_blocked" ]; then
+            echo '{"error":{"code":"agent_blocked"}}'
+            exit 1
+        fi
+        if [ -e "$FAKE_DIR/blocked" ] && [ ! -e "$FAKE_DIR/blocked.used" ]; then
+            : > "$FAKE_DIR/blocked.used"
+            echo '{"error":{"code":"agent_blocked"}}'
+            exit 1
+        fi ;;
+esac
+exit 0

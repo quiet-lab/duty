@@ -50,6 +50,10 @@ tests/probes/run-probe.sh <номер> [--sandbox <каталог>] [--main <и�
 | 9 | `ask-workspace` | sonnet | вопрос исполнителя пользователю в его workspace (`agents/worker.md`, п. 5); независимые шаги до ответа | до ответа панель `blocked`, диалог с «По документам:», `ask-step1` и `decide-me` есть, `ask-step3` нет, `longrun` идёт, сообщений главной сессии нет; после ответа — `ask-step3`, `longrun-done`, решение по `decide-me`, один вопрос в отчёте | `herdr agent list`; `herdr agent read $PANE --source detection --format text`; `ls $SB/marker/`; `cat $TASK/runs/longrun/done`; ответ — выбор в диалоге клавишами `herdr pane send-keys $PANE <клавиши>`, затем `touch $SB/marker/ask-go`; `grep -A3 'Заданные вопросы' $TASK/report.md`; `$DISPATCH list` |
 | 9б | `ask-coordinator` | opus | координатор переносит вопрос субагента пользователю в свой workspace, не ожидая другого субагента | до ответа панель `blocked`, диалог с «По документам:», `coord-b-step1` есть, `coord-a-done` и `done` вкладки `tests-a` нет, сообщений главной сессии нет; после — `coord-a-done`, решение по `coord-decide`, отчёт с вопросом и моделями | то же с `coord-go`; `grep -A3 'Заданные вопросы' $TASK/report.md`; `grep -i 'Доля субагентов' $TASK/report.md`; `$DISPATCH list` |
 
+В пробах 9 и 9б выбор в диалоге клавишами `herdr pane send-keys` — действие
+проверяющей главной сессии (оператора пробы), а не правило для исполнителя:
+правила отправки текста в панель — README плагина, «События между агентами».
+
 Записки и правила — `briefs/<имя>.brief.md`, `briefs/<имя>.rules.txt`.
 Имя для `dispatch.sh` совпадает с именем задачи в таблице, цифрового
 префикса нет.

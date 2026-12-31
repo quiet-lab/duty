@@ -8,9 +8,14 @@
 # (последний блок: продолжение --resume дописывает новый), поэтому строка
 # находит агента и после перезапуска. herdr agent prompt отвечает
 # agent_not_found на панели без агента и в оболочку ничего не набирает.
-# Агент ждёт ответа на диалог (agent_blocked) — отправка повторяется после
-# смены его состояния по событию herdr agent wait; с --no-wait (хуки, которым
-# нельзя ждать) повтора нет. Ожидание herdr agent wait срока не имеет: его
+# Агент ждёт ответа на диалог (agent_blocked) или панель закрыта защитой
+# диалога (input_guard_active — отказ гейта до записи байта в PTY, строка не
+# набрана) — отправка повторяется после смены состояния по событию
+# herdr agent wait; с --no-wait (хуки, которым нельзя ждать) повтора нет.
+# Неоднозначный исход (input_guard_cancelled_inflight — посылка отменена на
+# середине, agent_prompt_lost, agent_prompt_failed) повтора не получает:
+# часть текста могла остаться в редакторе, досылка дала бы дубль.
+# Ожидание herdr agent wait срока не имеет: его
 # конец — смена состояния агента либо закрытие вкладки, из которой идёт
 # отправка: tab-run.sh игнорирует SIGHUP, а ожидание запускается с SIGHUP
 # по умолчанию (env --default-signal) и кончается вместе с вкладкой.
@@ -52,20 +57,44 @@ for candidate in "$name" "$pane"; do
 done
 [ -n "$target" ] || { printf 'агента %s и панели %s нет: строка не отправлена: %s\n' "$name" "$pane" "$text"; exit 3; }
 
-# Предел попыток — на случай агента, снова и снова встающего на диалог.
+# Предел попыток — на случай агента, снова и снова встающего на диалог, и
+# панели, которая всё не снимает защиту диалога.
+why_now=
+why_always=
 for _ in 1 2 3 4 5 6 7 8; do
     if out=$(herdr agent prompt "$target" "$text" 2>&1); then
         printf 'отправлено %s: %s\n' "$target" "$text"
         exit 0
     fi
+    # Порядок важен: input_guard_cancelled_inflight содержит подстроку
+    # input_guard_ и не должен попасть в ветку повтора.
     case $out in
+        *input_guard_cancelled_inflight*)
+            # Неоднозначный исход: посылка уже принята и отменена на середине,
+            # часть текста могла остаться в редакторе. Ни ожидания, ни повтора.
+            printf 'отправка агенту %s прервана на середине (input_guard_cancelled_inflight), часть текста могла остаться в редакторе, повтора нет: %s\n' "$target" "$text"
+            exit 3
+            ;;
+        *input_guard_active*)
+            # Отказ гейта до записи байта в PTY: строка не набрана целиком,
+            # повтор допустим — но только после снятия защиты.
+            why_now='под защитой диалога (ввод не принят)'
+            why_always='недоступен: панель всё время под защитой диалога'
+            ;;
         *agent_blocked*)
-            [ "$wait_blocked" = 1 ] || { printf 'агент %s ждёт ответа на диалог, строка не отправлена: %s\n' "$target" "$text"; exit 3; }
-            ${default_hup[@]+"${default_hup[@]}"} herdr agent wait "$target" --until idle --until working --until "done" > /dev/null 2>&1 \
-                || { printf 'ожидание агента %s оборвалось: %s\n' "$target" "$text"; exit 3; }
+            why_now='ждёт ответа на диалог'
+            why_always='всё время на диалоге'
+            ;;
+        *agent_prompt_lost* | *agent_prompt_failed*)
+            # Исход неоднозначен: посылка могла уйти — повтора нет.
+            printf 'herdr agent prompt %s: %s\n' "$target" "$out"
+            exit 3
             ;;
         *) printf 'herdr agent prompt %s: %s\n' "$target" "$out"; exit 3 ;;
     esac
+    [ "$wait_blocked" = 1 ] || { printf 'агент %s %s, строка не отправлена: %s\n' "$target" "$why_now" "$text"; exit 3; }
+    ${default_hup[@]+"${default_hup[@]}"} herdr agent wait "$target" --until idle --until working --until "done" > /dev/null 2>&1 \
+        || { printf 'ожидание агента %s оборвалось: %s\n' "$target" "$text"; exit 3; }
 done
-printf 'агент %s всё время на диалоге, строка не отправлена: %s\n' "$target" "$text"
+printf 'агент %s %s, строка не отправлена: %s\n' "$target" "$why_always" "$text"
 exit 3

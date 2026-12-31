@@ -19,6 +19,7 @@
 - [x] 3.2 Реализовать legacy-ветку: предварительная проверка `agent get` и `pane.input_guard.status`, один вызов `herdr agent prompt` с `--wait --until … --timeout 30`, успех как `submitted_unconfirmed` с `pty_echo_unconfirmed`.
 - [x] 3.3 Реализовать переход в `needs_manual` для `agent_prompt_lost`, `agent_prompt_failed`, `input_guard_cancelled_inflight`, `delivery_conflict` и неопределённого таймаута raw-отправки с сохранением полного текста и уведомлением оператора.
 - [x] 3.4 Сделать `delivered_at` выставляемым только при `persisted`, а `acknowledged_at` — только командой `events --ack`; проверить совместимость с `is_final()`.
+- [x] 3.5 Устранить дефект D1 (rollout-live2): разделить финальность для управления доставкой (`is_final`: после ack не пересылать, не откладывать, не «дожимать») и зеркалирование статуса (`is_settled`: ack не замораживает `delivery_state`/`delivered_at`); `events --ack` синхронизирует статус до записи `acknowledged_at`; догоняющее зеркалирование в `events --all`/`list`/`deliver <имя>` для подтверждённых structured-событий; legacy-исход записи при ack во время отправки.
 
 ## 4. Per-parent lock и владелец повтора
 
@@ -52,3 +53,4 @@
 ## 8. Проверка
 
 - [x] 8.1 Прогнать `openspec validate structured-agent-delivery --strict`, затронутые тесты `duty` и проверку длин тел требований; зафиксировать результат без изменения поведения `tab-run.sh` и `wait-done.sh`.
+- [x] 8.2 После правки D1: тесты ack до/после синхронизации, отсутствия дублей и «дожимания», терминальных состояний и legacy-ветки (`AckMirrorTest`); полный sweep `scripts/tests/test_*.py` в изоляции и `openspec validate --strict` зелёные.

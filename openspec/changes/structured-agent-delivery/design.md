@@ -111,6 +111,26 @@ Structured-ветка выбирается только при `supported == tru
 `delivery_quality`, `deferred_reason` и `delivery_error` — только диагностика;
 временная ошибка сети или guard не переводит событие в необратимое состояние.
 
+Два понятия финальности (правка по дефекту D1 rollout-live2):
+
+- `is_final` (`delivered_at` или `acknowledged_at`) — финальность **для
+  управления доставкой**: событие не пересылается, не откладывается, не
+  получает `delivery_error` и выпадает из обхода владельца повтора
+  (`is_drivable`).
+- `is_settled` (`delivered_at` или терминальное `delivery_state`:
+  `persisted`/`submitted_unconfirmed`/`needs_manual`) — финальность **для
+  зеркалирования статуса**: `apply_structured_status` останавливается только
+  на нём. `acknowledged_at` зеркалирование не останавливает — тело события
+  само просит модель немедленно выполнить `events --ack`, поэтому ack почти
+  всегда обгонял бы синхронизацию владельца повтора, и файл навсегда
+  оставался `queued`/`delivered_at: null` при серверном `persisted`.
+
+`events --ack` под per-parent `LOCK_NB` сначала синхронизирует статус
+(`mirror_outbox_status`), затем пишет `acknowledged_at`; при занятом локе ack
+пишется без ожидания, а статус догоняется позже через `events --all`, `list`
+и `deliver <имя>` (для подтверждённого события — только чтение
+`agent.prompt_status`, без отправок).
+
 ### 4. Алгоритм доставки (§7.3)
 
 `canonical_body` — чистая детерминированная функция сохранённых полей события

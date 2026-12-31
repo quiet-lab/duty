@@ -256,7 +256,7 @@ Legacy-отправка SHALL выполняться одним вызовом `
 - **THEN** отложенные события подхватываются и доставляются; тот же проход выполняется в `supervise_loop` и в detached worker после нового события
 
 ### Requirement: Синхронизация статуса в events и list
-Команды `events` и `list` SHALL только синхронизировать локальные поля из `agent.prompt_status` короткими сокетными вызовами со сроком 1 с и SHALL NOT запускать отправку сообщений. При недоступном сокете они SHALL показывать последнее сохранённое локальное состояние без ошибки.
+Команды `events` и `list` SHALL только синхронизировать локальные поля из `agent.prompt_status` короткими сокетными вызовами со сроком 1 с и SHALL NOT запускать отправку сообщений. При недоступном сокете они SHALL показывать последнее сохранённое локальное состояние без ошибки. Синхронизация SHALL выполняться и для событий с `acknowledged_at`, пока `delivery_state` автоматический; подтверждение SHALL NOT останавливать зеркалирование статуса и SHALL NOT делать такое событие drivable.
 
 #### Scenario: AD-43 Короткая синхронизация статуса
 - **GIVEN** у события есть `delivery_id`
@@ -267,6 +267,21 @@ Legacy-отправка SHALL выполняться одним вызовом `
 - **GIVEN** сокет Herdr недоступен
 - **WHEN** вызывается `events` или `list`
 - **THEN** команда показывает последнее локальное состояние и не блокируется
+
+#### Scenario: AD-50 Догоняющее зеркалирование после подтверждения
+- **GIVEN** событие имеет `acknowledged_at`, а `delivery_state` равен `queued`, `inflight`, `in_memory` или `pending` при начатой структурной доставке
+- **WHEN** сервер сообщает `entry.status == "persisted"`, и вызывается `events --all`, `list` или `deliver <имя>`
+- **THEN** файл события получает `delivery_state = "persisted"`, `persisted_at`, `delivered_at` и `delivery_quality = "persisted_session_entry"`, `acknowledged_at` сохраняется, новая отправка не выполняется, а событие не становится drivable
+
+#### Scenario: AD-51 Подтверждение после синхронизации статуса
+- **GIVEN** у события начата структурная доставка в автоматическом состоянии
+- **WHEN** вызывается `events --ack <имя>` и per-parent лок свободен
+- **THEN** статус записи синхронизируется до записи `acknowledged_at`; при занятом локе `acknowledged_at` записывается без ожидания, а статус догоняется позже командами `events --all`, `list`, `deliver <имя>`
+
+#### Scenario: AD-52 Терминальные состояния после подтверждения не меняются
+- **GIVEN** подтверждённое событие находится в `persisted`, `submitted_unconfirmed` или `needs_manual`, либо не имеет поля `delivery_state`
+- **WHEN** вызывается `events --all`, `list`, `events --ack` или `deliver <имя>`
+- **THEN** поля доставки не меняются, сервер не опрашивается по этому событию и отправок не выполняется
 
 ### Requirement: Запреты для воркеров
 Хук `hooks/forbid.py` SHALL запрещать воркерам `agent send-keys`, любые подкоманды `herdr pane input-guard` и флаг `--force` в `pane send-*`, `pane run`, `agent prompt` и `agent send-keys`. Read-only команды `agent get`, `agent list`, `agent wait` и `pane list` SHALL оставаться разрешёнными. `--force` и `input-guard release`/`clear` SHALL оставаться доступными только оператору.

@@ -1284,5 +1284,320 @@ class ReviewFixesTest(Base):
         self.assertEqual(self.event("b2")["delivery_state"], "submitted_unconfirmed", "второе событие доставлено")
 
 
+class AckMirrorTest(Base):
+    """D1: ack раньше синхронизации не замораживает `delivery_state`/`delivered_at`.
+
+    Подтверждение модели (`acknowledged_at`) останавливает только управление
+    доставкой (не пересылать, не откладывать, не «дожимать»), но не
+    зеркалирование статуса записи outbox: `events --all`, `list` и `deliver
+    <имя>` обязаны догнать сервер и после ack, а `events --ack` синхронизирует
+    статус до записи `acknowledged_at`.
+    """
+
+    ACK_AT = "2026-12-31T13:35:00Z"
+
+    def queued(self, name: str = "e1") -> str:
+        self.make_event(name)
+        self.deliver(name)
+        return self.event(name)["delivery_id"]
+
+    def ack_directly(self, name: str = "e1") -> None:
+        """Файл таким, каким его оставляла дефектная версия: ack есть, статус не догнан."""
+        event = self.event(name)
+        event["acknowledged_at"] = self.ACK_AT
+        ar.atomic_json(ar.event_path_for(name), event)
+
+    def events_all(self) -> None:
+        args = SimpleNamespace(ack=None, parent=None, all=True, json=True)
+        self.assertEqual(ar.cmd_events(args), 0)
+
+    def assert_persisted(self, name: str = "e1") -> None:
+        event = self.event(name)
+        self.assertEqual(event["delivery_state"], "persisted")
+        self.assertTrue(event["delivered_at"], "delivered_at заполнен")
+        self.assertTrue(event["persisted_at"], "persisted_at заполнен")
+        self.assertEqual(event["delivery_quality"], "persisted_session_entry")
+        self.assertNotIn("delivery_error", event)
+        self.assertNotIn("deferred_reason", event)
+        self.assertTrue(event["acknowledged_at"], "ack не потерян")
+
+    # 1. ack до синхронизации -----------------------------------------------
+
+    def test_ack_before_sync_is_caught_up_by_events_all(self) -> None:
+        server = self.start_server()
+        delivery_id = self.queued()
+        server.outbox[delivery_id]["status"] = "persisted"
+        self.ack_directly()
+        self.assertEqual(self.event()["delivery_state"], "queued")
+        self.assertIsNone(self.event()["delivered_at"])
+        self.assertFalse(ar.is_settled(self.event()), "ack не считается достигнутым серверным статусом")
+        self.events_all()
+        self.assert_persisted()
+        self.assertEqual(self.event()["acknowledged_at"], self.ACK_AT)
+        self.assertEqual(server.methods().count("agent.prompt"), 1, "нового enqueue нет")
+        self.assertEqual(self.legacy_prompts(), [])
+        self.assertFalse(ar.is_drivable(self.event()), "управление доставкой остановлено")
+        self.assertTrue(ar.is_final(self.event()), "для управления событие по-прежнему финально")
+        self.assertTrue(ar.is_settled(self.event()), "серверный статус достигнут")
+
+    def test_ack_before_sync_is_caught_up_by_list(self) -> None:
+        server = self.start_server()
+        delivery_id = self.queued()
+        server.outbox[delivery_id]["status"] = "persisted"
+        self.ack_directly()
+        self.assertEqual(ar.cmd_list(SimpleNamespace(json=True)), 0)
+        self.assert_persisted()
+        self.assertEqual(server.methods().count("agent.prompt"), 1)
+
+    def test_ack_before_sync_is_caught_up_by_manual_deliver(self) -> None:
+        """`deliver <имя>` подтверждённого события только читает статус, ничего не шлёт."""
+        server = self.start_server()
+        delivery_id = self.queued()
+        server.outbox[delivery_id]["status"] = "persisted"
+        self.ack_directly()
+        self.assertEqual(self.deliver("e1"), 0)
+        self.assert_persisted()
+        self.assertEqual(server.methods().count("agent.prompt"), 1, "enqueue не повторяется")
+        self.assertEqual(self.legacy_prompts(), [])
+
+    def test_ack_while_parent_lock_busy_is_written_without_waiting(self) -> None:
+        """Лок занят доставщиком: ack записывается сразу (без синхронизации), догоняет `events --all`."""
+        server = self.start_server()
+        delivery_id = self.queued()
+        server.outbox[delivery_id]["status"] = "persisted"
+        with ar.parent_lock("w1", blocking=True):
+            probes = server.methods().count("agent.prompt_status")
+            done = self.cli("events", "--ack", "e1")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(server.methods().count("agent.prompt_status"), probes, "при занятом локе сокет не опрашивается")
+        event = self.event()
+        self.assertTrue(event["acknowledged_at"], "ack записан даже при занятом локе")
+        self.assertEqual(event["delivery_state"], "queued", "синхронизация пропущена — лок был занят")
+        self.events_all()
+        self.assert_persisted()
+        self.assertEqual(server.methods().count("agent.prompt"), 1)
+
+    def test_ack_syncs_status_before_writing_acknowledged_at(self) -> None:
+        server = self.start_server()
+        delivery_id = self.queued()
+        server.outbox[delivery_id]["status"] = "persisted"
+        seen: list[dict | None] = []
+        original = server.handle
+
+        def spy(request: dict):
+            if request.get("method") == "agent.prompt_status":
+                seen.append(ar.read_json(ar.event_path_for("e1")))
+            return original(request)
+
+        server.handle = spy
+        done = self.cli("events", "--ack", "e1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "ack=e1", "формат вывода не меняется")
+        self.assert_persisted()
+        self.assertTrue(seen, "probe выполнен")
+        self.assertNotIn("acknowledged_at", seen[0], "probe раньше записи ack")
+        self.assertLessEqual(self.event()["delivered_at"], self.event()["acknowledged_at"], "delivered_at не позже ack")
+        self.assertEqual(server.methods().count("agent.prompt"), 1)
+        self.assertEqual(self.legacy_prompts(), [])
+
+    def test_ack_mirrors_non_persisted_status_without_delivered_at(self) -> None:
+        server = self.start_server()
+        delivery_id = self.queued()
+        server.outbox[delivery_id]["status"] = "inflight"
+        done = self.cli("events", "--ack", "e1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        event = self.event()
+        self.assertEqual(event["delivery_state"], "inflight")
+        self.assertTrue(event["inflight_at"])
+        self.assertIsNone(event.get("delivered_at"), "delivered_at только при persisted")
+        self.assertTrue(event["acknowledged_at"])
+
+    def test_ack_of_pending_attempted_event_mirrors_existing_entry(self) -> None:
+        """Потерянный ответ enqueue + ack: запись в outbox есть — статус всё равно догоняется."""
+        server = self.start_server()
+        self.make_event("e1")
+        delivery_id = self.event("e1")["delivery_id"]
+        server.drop_response_ids.add(delivery_id)
+        self.cli("deliver", "e1")
+        self.assertEqual(self.event("e1")["delivery_state"], "pending")
+        self.assertTrue(self.event("e1")["structured_attempted"])
+        self.assertEqual(len(server.outbox), 1)
+        server.outbox[delivery_id]["status"] = "persisted"
+        done = self.cli("events", "--ack", "e1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_persisted()
+        self.assertEqual(server.methods().count("agent.prompt"), 1, "нового enqueue нет")
+
+    # 2. ack после синхронизации --------------------------------------------
+
+    def test_ack_after_sync_keeps_synced_fields(self) -> None:
+        server = self.start_server()
+        delivery_id = self.queued()
+        server.outbox[delivery_id]["status"] = "persisted"
+        self.events_all()
+        before = self.event()
+        self.assertEqual(before["delivery_state"], "persisted")
+        probes = server.methods().count("agent.prompt_status")
+        done = self.cli("events", "--ack", "e1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after = self.event()
+        for field in (
+            "delivery_state",
+            "delivered_at",
+            "persisted_at",
+            "queued_at",
+            "delivery_quality",
+            "delivery_id",
+            "delivery_body",
+        ):
+            self.assertEqual(after[field], before[field], field)
+        self.assertTrue(after["acknowledged_at"])
+        self.assertEqual(server.methods().count("agent.prompt_status"), probes, "persisted повторно не опрашивается")
+        self.assertEqual(server.methods().count("agent.prompt"), 1)
+
+    # 3. после ack — ни дубля, ни «дожимания» ---------------------------------
+
+    def test_acked_event_is_not_driven_by_deliver_or_pending(self) -> None:
+        server = self.start_server()
+        self.queued()
+        self.ack_directly()
+        enqueues = server.methods().count("agent.prompt")
+        self.assertFalse(ar.is_drivable(self.event()))
+        self.assertEqual(self.deliver("e1"), 0)
+        self.assertEqual(self.deliver(pending=True, parent="w1"), 0)
+        self.assertEqual(ar.reconcile_and_drive_deliveries(parent_filter="w1"), 0, "подтверждённое событие вне обхода владельца повтора")
+        self.assertEqual(server.methods().count("agent.prompt"), enqueues, "enqueue не повторяется")
+        self.assertEqual(self.legacy_prompts(), [], "legacy не вызывается")
+        self.assertEqual(len(server.outbox), 1)
+        self.assertEqual(self.event()["delivery_state"], "queued", "сервер всё ещё queued")
+        self.assertTrue(self.event()["acknowledged_at"])
+
+    def test_acked_event_keeps_management_finality(self) -> None:
+        """defer_event/save_delivery_error/mark_needs_manual после ack файл не меняют."""
+        self.start_server()
+        self.queued()
+        self.ack_directly()
+        before = self.event()
+        path = ar.event_path_for("e1")
+        self.assertEqual(ar.defer_event(path, before, "причина", "ошибка"), 0)
+        self.assertEqual(ar.save_delivery_error(path, before, "ошибка"), 0)
+        self.assertEqual(ar.mark_needs_manual(path, before, "сообщение"), 0)
+        self.assertEqual(self.event(), before, "файл не тронут")
+        self.assertEqual(self.manual_notifications(), [], "ложной тревоги нет")
+
+    # 5. остальные состояния и legacy-ветка ----------------------------------
+
+    def test_persisted_with_ack_is_left_alone(self) -> None:
+        server = self.start_server()
+        delivery_id = self.queued()
+        server.outbox[delivery_id]["status"] = "persisted"
+        self.events_all()
+        before = self.event()
+        self.assertEqual(before["delivery_state"], "persisted")
+        self.ack_directly()
+        probes = server.methods().count("agent.prompt_status")
+        self.events_all()
+        self.assertEqual(ar.cmd_list(SimpleNamespace(json=True)), 0)
+        self.assertEqual(self.deliver("e1"), 0)
+        after = self.event()
+        self.assertEqual(after, self.event())
+        for field in ("delivery_state", "delivered_at", "persisted_at", "delivery_quality"):
+            self.assertEqual(after[field], before[field], field)
+        self.assertEqual(after["acknowledged_at"], self.ACK_AT)
+        self.assertEqual(server.methods().count("agent.prompt_status"), probes, "persisted повторно не опрашивается")
+
+    def test_legacy_event_with_ack_is_left_alone(self) -> None:
+        server = self.start_server(prompt_status_supported=False, guard_supported=False)
+        self.make_event("e1")
+        self.deliver("e1")
+        before = self.event()
+        self.assertEqual(before["delivery_state"], "submitted_unconfirmed")
+        done = self.cli("events", "--ack", "e1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after = self.event()
+        for field in ("delivery_state", "delivered_at", "submitted_at", "delivery_quality"):
+            self.assertEqual(after[field], before[field], field)
+        self.assertTrue(after["acknowledged_at"])
+        socket_calls = len(server.requests)
+        herdr_calls = len(self.calls())
+        self.events_all()
+        self.assertEqual(ar.cmd_list(SimpleNamespace(json=True)), 0)
+        self.assertEqual(self.deliver("e1"), 0)
+        self.assertEqual(self.deliver(pending=True, parent="w1"), 0)
+        self.assertEqual(len(server.requests), socket_calls, "по legacy-событию сокет не опрашивается")
+        self.assertEqual(len(self.calls()), herdr_calls, "herdr не вызывается")
+        self.assertEqual(len(self.legacy_prompts()), 1, "повтора нет")
+        self.assertEqual(self.event()["delivery_state"], "submitted_unconfirmed")
+
+    def test_legacy_old_format_event_with_ack(self) -> None:
+        """Старый файл без `delivery_state`: ack и `events --all` работают, ничего не отправляется."""
+        self.start_server(prompt_status_supported=False, guard_supported=False)
+        event = self.make_event("e1")
+        for field in ("delivery_state", "delivery_id", "delivery_body"):
+            event.pop(field, None)
+        ar.atomic_json(ar.event_path_for("e1"), event)
+        done = self.cli("events", "--ack", "e1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.event()["acknowledged_at"])
+        self.events_all()
+        self.assertEqual(self.deliver("e1"), 0)
+        self.assertNotIn("delivery_state", self.event())
+        self.assertEqual(self.legacy_prompts(), [], "подтверждённое событие не пересылается")
+
+    def test_legacy_ack_during_send_still_records_outcome(self) -> None:
+        """Ack пришёл, пока шла legacy-отправка: её исход всё равно записывается, ack не теряется."""
+        self.start_server(prompt_status_supported=False, guard_supported=False)
+        self.make_event("e1")
+        self.write("prompt_gate", "1")
+        proc = self.cli_popen("deliver", "e1")
+        self.addCleanup(proc.kill)
+        self.wait_for(lambda: any(m[0] == "enter" for m in self.markers()), "legacy-отправка началась")
+        done = self.cli("events", "--ack", "e1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.event()["acknowledged_at"])
+        self.remove("prompt_gate")
+        self.assertEqual(proc.wait(timeout=60), 0)
+        event = self.event()
+        self.assertEqual(event["delivery_state"], "submitted_unconfirmed")
+        self.assertTrue(event["delivered_at"])
+        self.assertTrue(event["submitted_at"])
+        self.assertEqual(event["delivery_quality"], "pty_echo_unconfirmed")
+        self.assertTrue(event["acknowledged_at"], "ack не потерян")
+        self.assertEqual(len(self.legacy_prompts()), 1)
+        self.deliver("e1")
+        self.deliver(pending=True, parent="w1")
+        self.assertEqual(len(self.legacy_prompts()), 1, "повтора нет")
+
+    # устойчивость самого ack -------------------------------------------------
+
+    def test_ack_without_socket_writes_ack_without_herdr_calls(self) -> None:
+        self.start_server()
+        self.queued()
+        os.environ.pop("HERDR_SOCKET_PATH", None)
+        herdr_calls = len(self.calls())
+        done = self.cli("events", "--ack", "e1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        event = self.event()
+        self.assertTrue(event["acknowledged_at"])
+        self.assertEqual(event["delivery_state"], "queued")
+        self.assertEqual(len(self.calls()), herdr_calls, "herdr не вызывается")
+
+    def test_ack_survives_unreachable_socket(self) -> None:
+        self.start_server()
+        self.queued()
+        os.environ["HERDR_SOCKET_PATH"] = str(self.fake / "нет.sock")
+        done = self.cli("events", "--ack", "e1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        event = self.event()
+        self.assertTrue(event["acknowledged_at"])
+        self.assertEqual(event["delivery_state"], "queued")
+
+    def test_ack_of_missing_event_fails_as_before(self) -> None:
+        self.start_server()
+        done = self.cli("events", "--ack", "нет-такого")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("не найдено", done.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

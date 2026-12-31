@@ -99,6 +99,12 @@ DELIVERY_STATES = (
 #: пересылается автоматически никогда.
 AUTO_STATES = ("pending", "queued", "inflight", "in_memory")
 
+#: Терминальные состояния доставки: серверный статус достигнут
+#: (`persisted`), исход не подтверждается (`submitted_unconfirmed`) либо
+#: нужен человек (`needs_manual`). Управление доставкой и зеркалирование
+#: статуса останавливаются на них, но не на `acknowledged_at`.
+SETTLED_DELIVERY_STATES = ("persisted", "submitted_unconfirmed", "needs_manual")
+
 #: Поля доставки, которые `emit_event` обязан сохранить при перезаписи
 #: файла события (второй `delivery_id`, сброс sticky-флага и «оживление»
 #: `needs_manual`/`submitted_unconfirmed`/`persisted` недопустимы).
@@ -182,14 +188,30 @@ def event_path_for(name: str) -> Path:
 
 
 def is_final(event: dict) -> bool:
-    """Финальное ли событие по старому правилу (`delivered_at`/`acknowledged_at`).
+    """Финально ли событие для **управления** доставкой.
 
-    Для structured доставки `delivered_at` появляется только при
-    подтверждённом `persisted`, поэтому `queued`/`inflight`/`in_memory`
-    финальными не считаются и владелец повтора следит за ними до
-    `persisted`, не пересылая заново.
+    После `delivered_at`/`acknowledged_at` событие больше не «drivable»: его
+    не пересылают, не откладывают, не снабжают `delivery_error`. Для
+    structured доставки `delivered_at` появляется только при
+    подтверждённом `persisted`, поэтому `queued`/`inflight`/`in_memory` не
+    финальны, и владелец повтора следит за ними до `persisted`, не
+    пересылая заново.
+
+    Это **не** останавливает зеркалирование статуса (`is_settled`): файл
+    события обязан догонять сервер и после ack.
     """
     return bool(event.get("acknowledged_at") or event.get("delivered_at"))
+
+
+def is_settled(event: dict) -> bool:
+    """Доставка уже в терминальном состоянии — зеркалировать нечего.
+
+    В отличие от `is_final`, `acknowledged_at` здесь не учитывается:
+    подтверждение модели не отменяет догоняющую синхронизацию
+    `delivery_state`/`delivered_at` по записи outbox. `delivered_at` учтён
+    на случай старых файлов без поля `delivery_state`.
+    """
+    return bool(event.get("delivered_at")) or event.get("delivery_state") in SETTLED_DELIVERY_STATES
 
 
 def is_drivable(event: dict) -> bool:
@@ -936,7 +958,7 @@ def defer_event(path: Path, event: dict, reason: str, error_text: str | None = N
     outbox не подтверждена, повтор будет только структурным).
     """
     current = reload_or(path, event)
-    if is_final(current) or current.get("delivery_state") in ("persisted", "submitted_unconfirmed", "needs_manual"):
+    if is_final(current) or is_settled(current):
         return 0
     if pending or current.get("delivery_state") not in ("queued", "inflight", "in_memory"):
         current["delivery_state"] = "pending"
@@ -953,7 +975,7 @@ def defer_event(path: Path, event: dict, reason: str, error_text: str | None = N
 def mark_needs_manual(path: Path, event: dict, message: str) -> int:
     """Неоднозначный исход: автоматических повторов больше не будет."""
     current = reload_or(path, event)
-    if is_final(current) or current.get("delivery_state") in ("persisted", "submitted_unconfirmed"):
+    if is_final(current) or is_settled(current):
         return 0
     current["delivery_state"] = "needs_manual"
     current["delivery_error"] = f"{message}; полный текст: {path}"
@@ -979,9 +1001,13 @@ def apply_structured_status(path: Path, event: dict, status: str, pane: str | No
     """Зеркалировать статус записи outbox в файл события.
 
     `delivered_at` ставится только при подтверждённом `persisted`.
+    Останавливает только терминальное состояние доставки (`is_settled`):
+    `acknowledged_at` зеркалирование не останавливает — после ack файл
+    продолжает догонять сервер. Отправок здесь нет, поэтому дубль
+    невозможен.
     """
     current = reload_or(path, event)
-    if is_final(current):
+    if is_settled(current):
         return 0
     if status == "persisted":
         current["delivery_state"] = "persisted"
@@ -1047,7 +1073,7 @@ def deliver_structured(path: Path, event: dict, pane: str, probe: dict) -> int:
             return apply_structured_status(path, event, str(entry["status"]), pane)
         return 0
     current = reload_or(path, event)
-    if is_final(current) or current.get("delivery_state") in ("persisted", "submitted_unconfirmed", "needs_manual"):
+    if is_final(current) or is_settled(current):
         return 0
     # Строгий порядок: sticky-флаг и delivery_id на диске ДО первого RPC.
     current["structured_attempted"] = True
@@ -1114,8 +1140,10 @@ def deliver_legacy(path: Path, event: dict, pane: str) -> int:
         return mark_needs_manual(path, event, f"herdr agent prompt: {error}; исход не определён, повтор не выполняется")
     if sent.returncode == 0:
         current = reload_or(path, event)
-        if is_final(current):
+        if is_settled(current):
             return 0
+        # Исход отправки записывается и при ack, пришедшем во время вызова:
+        # иначе файл навсегда остался бы `pending`/`delivered_at: null`.
         current["delivery_state"] = "submitted_unconfirmed"
         current["submitted_at"] = now_utc()
         current["delivered_at"] = now_utc()
@@ -1147,7 +1175,14 @@ def deliver_locked(name: str, *, timeout_ms: int = 600000) -> int:
     event = read_json(path)
     if event is None:
         return 0
-    if is_final(event) or event.get("delivery_state") in ("persisted", "submitted_unconfirmed", "needs_manual"):
+    if is_final(event):
+        # После ack событие не пересылается и не «дожимается», но его файл
+        # обязан догонять сервер: только чтение `agent.prompt_status`,
+        # без единой отправки.
+        if can_mirror_status(event):
+            mirror_outbox_status(event, path)
+        return 0
+    if is_settled(event):
         return 0
     parent = event.get("parent")
     if not parent:
@@ -1190,19 +1225,53 @@ def deliver_locked(name: str, *, timeout_ms: int = 600000) -> int:
     return deliver_legacy(path, event, pane)
 
 
+def can_mirror_status(event: dict) -> bool:
+    """Есть ли что синхронизировать из outbox.
+
+    Только начатая структурная доставка (`structured_attempted` и
+    `delivery_id`) в автоматическом состоянии и при настроенном сокете.
+    Legacy-события и терминальные состояния сервер не опрашивают.
+    """
+    if not event.get("structured_attempted") or not event.get("delivery_id"):
+        return False
+    if event.get("delivery_state") not in AUTO_STATES:
+        return False
+    return socket_configured()
+
+
+def mirror_outbox_status(event: dict, path: Path) -> dict:
+    """Прочитать `agent.prompt_status` и зеркалировать `entry.status` в файл.
+
+    Выполняется под per-parent локом вызывающего. Никаких отправок: при
+    недоступном сокете, отказе сервера или отсутствии записи в outbox
+    возвращается переданное локальное состояние, файл не меняется.
+    """
+    try:
+        result = herdr_prompt.prompt_status(
+            event.get("delivered_to") or None,
+            str(event.get("delivery_id")),
+            timeout_s=SYNC_SOCKET_TIMEOUT_S,
+        )
+    except (herdr_prompt.HerdrRpcError, herdr_prompt.HerdrTransportError):
+        return event
+    entry = result.get("entry")
+    if not isinstance(entry, dict) or not entry.get("status"):
+        return event
+    apply_structured_status(path, event, str(entry["status"]), event.get("delivered_to"))
+    return read_json(path) or event
+
+
 def sync_event_status(event: dict, path: Path) -> dict:
     """Короткая синхронизация локальных полей из `agent.prompt_status`.
 
     Только чтение сокета (срок 1 с) и запись локального файла: никаких
     отправок и никакой блокировки при недоступном сокете. Запись файла
     выполняется под per-parent `LOCK_NB`: лок занят доставщиком — показывается
-    последнее локальное состояние.
+    последнее локальное состояние. Работает и для событий с
+    `acknowledged_at`: подтверждение модели не замораживает
+    `delivery_state`/`delivered_at`.
     """
-    if not event.get("structured_attempted") or not event.get("delivery_id"):
-        return event
-    if event.get("delivery_state") not in AUTO_STATES:
-        return event
-    if not socket_configured():
+    if not can_mirror_status(event):
         return event
     parent = event.get("parent")
     if not parent:
@@ -1210,19 +1279,7 @@ def sync_event_status(event: dict, path: Path) -> dict:
     with parent_lock(parent, blocking=False) as acquired:
         if not acquired:
             return event
-        try:
-            result = herdr_prompt.prompt_status(
-                event.get("delivered_to") or None,
-                str(event.get("delivery_id")),
-                timeout_s=SYNC_SOCKET_TIMEOUT_S,
-            )
-        except (herdr_prompt.HerdrRpcError, herdr_prompt.HerdrTransportError):
-            return event
-        entry = result.get("entry")
-        if not isinstance(entry, dict) or not entry.get("status"):
-            return event
-        apply_structured_status(path, event, str(entry["status"]), event.get("delivered_to"))
-        return read_json(path) or event
+        return mirror_outbox_status(event, path)
 
 
 def drive_pending_prompts(parent) -> int:
@@ -1375,16 +1432,46 @@ def cmd_deliver(args) -> int:
             return 1
 
 
+def write_ack(path: Path, event: dict, name: str) -> int:
+    """Записать `acknowledged_at` в свежую копию файла (не затирая прочие поля)."""
+    current = reload_or(path, event)
+    current["acknowledged_at"] = now_utc()
+    atomic_json(path, current)
+    print(f"ack={name}")
+    return 0
+
+
+def ack_event(name: str) -> int:
+    """Подтверждение события моделью (`events --ack <имя>`).
+
+    До записи `acknowledged_at` статус записи outbox синхронизируется
+    (`mirror_outbox_status`), чтобы файл был корректен уже в момент ack:
+    тело события просит модель подтвердить получение сразу, и без этого
+    ack почти всегда обгонял бы синхронизацию владельца повтора. Синхронизация
+    и запись ack выполняются под per-parent `LOCK_NB`; лок занят
+    доставщиком — ack записывается без ожидания, как прежде, а файл
+    догоняется позже (`events --all`, `list`, `deliver <имя>`). Поля события,
+    вывод и коды возврата не меняются.
+    """
+    path = events_dir() / f"{name}.json"
+    event = read_json(path)
+    if event is None:
+        raise SystemExit(f"agent-run: событие {name!r} не найдено")
+    parent = event.get("parent")
+    if parent and can_mirror_status(event):
+        with parent_lock(parent, blocking=False) as acquired:
+            if acquired:
+                try:
+                    mirror_outbox_status(event, path)
+                except Exception:  # noqa: BLE001 — синхронизация — лучшая попытка, ack важнее
+                    pass
+                return write_ack(path, event, name)
+    return write_ack(path, event, name)
+
+
 def cmd_events(args) -> int:
     if args.ack:
-        path = events_dir() / f"{args.ack}.json"
-        event = read_json(path)
-        if event is None:
-            raise SystemExit(f"agent-run: событие {args.ack!r} не найдено")
-        event["acknowledged_at"] = now_utc()
-        atomic_json(path, event)
-        print(f"ack={args.ack}")
-        return 0
+        return ack_event(args.ack)
     parent = args.parent or os.environ.get("HERDR_WORKSPACE_ID")
     events = []
     for path in sorted(events_dir().glob("*.json")) if events_dir().is_dir() else []:
@@ -1396,7 +1483,9 @@ def cmd_events(args) -> int:
         if not args.all and event.get("acknowledged_at"):
             continue
         # Короткая синхронизация статуса outbox: только чтение сокета (1 с),
-        # без блокировки при недоступном сокете и без отправок.
+        # без блокировки при недоступном сокете и без отправок. Для
+        # подтверждённых событий (`--all`) — догоняющее зеркалирование: ack
+        # не замораживает `delivery_state`/`delivered_at`.
         events.append(sync_event_status(event, path))
     if args.json:
         print(json.dumps(events, ensure_ascii=False, indent=2))
